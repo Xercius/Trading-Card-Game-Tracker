@@ -659,7 +659,7 @@ public sealed class SwuSharedImporterRegressionTests
         {
             await using var db = database.Open();
             Assert.Equal(run == 0 ? 0 : 2, await db.Sets.CountAsync());
-            var importer = new SwuDbImporter(db, new SWUApiClient(http), NullLogger<SwuDbImporter>.Instance);
+            var importer = new SwuDbImporter(db, new SWUApiClient(http, TimeSpan.Zero), NullLogger<SwuDbImporter>.Instance);
             var summary = await importer.ImportFromRemoteAsync(new ImportOptions(DryRun: false));
 
             Assert.Equal(0, summary.Errors);
@@ -676,13 +676,14 @@ public sealed class SwuSharedImporterRegressionTests
         }
 
         Assert.Equal([1, 2, 1, 2], handler.Requests
-            .Select(uri => int.Parse(HttpUtility.ParseQueryString(uri.Query)["pagination[page]"]!)).ToArray());
+            .Select(uri => int.Parse(HttpUtility.ParseQueryString(uri.Query)["page"]!)).ToArray());
         Assert.All(handler.Requests, uri =>
         {
-            Assert.EndsWith("/card-list", uri.AbsolutePath);
+            Assert.EndsWith("/card-database/cards", uri.AbsolutePath);
             var query = HttpUtility.ParseQueryString(uri.Query);
             Assert.Equal("en", query["locale"]);
-            Assert.DoesNotContain(query.AllKeys, key => key?.StartsWith("filters[", StringComparison.Ordinal) == true);
+            Assert.Equal("all", query["filters[printingType]"]);
+            Assert.Null(query["filters[sets]"]);
         });
     }
 
@@ -708,7 +709,7 @@ public sealed class SwuSharedImporterRegressionTests
         };
         await using (var db = database.Open())
         {
-            var importer = new SwuDbImporter(db, new SWUApiClient(http), NullLogger<SwuDbImporter>.Instance);
+            var importer = new SwuDbImporter(db, new SWUApiClient(http, TimeSpan.Zero), NullLogger<SwuDbImporter>.Instance);
             await Assert.ThrowsAnyAsync<Exception>(() => importer.ImportFromRemoteAsync(
                 new ImportOptions(DryRun: false, SetCode: setCode)));
             Assert.Empty(db.ChangeTracker.Entries());
@@ -848,7 +849,7 @@ public sealed class SwuSharedImporterRegressionTests
         public Task<IReadOnlyList<StrapiRecord>> GetAllCardsAsync(SWUCardFilter filter,
             CancellationToken ct = default) => throw new NotSupportedException();
 
-        public Task<int?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
+        public Task<string?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
             => throw new NotSupportedException();
     }
 
@@ -856,35 +857,68 @@ public sealed class SwuSharedImporterRegressionTests
     {
         internal List<Uri> Requests { get; } = [];
 
+        private static object PayloadDoc(string id, int legacyId, string title, string setCode, string importId)
+            => new
+            {
+                id,
+                legacyId,
+                legacyUid = $"uid-{legacyId}",
+                importId,
+                isDefault = true,
+                cardNumber = legacyId,
+                orientation = "vertical",
+                hasFoil = false,
+                locale = "en",
+                set = new { id = $"set-{setCode}", code = setCode, name = setCode },
+                rarity = new { id = "r-c", name = "Common", code = "C" },
+                variantType = new { id = "v-std", slug = "standard", name = "Standard" },
+                printingType = new { id = "p-orig", slug = "standard", name = "Original" },
+                card = new
+                {
+                    id = $"card-{id}",
+                    cardUID = $"uid-{legacyId}",
+                    legacyId,
+                    title,
+                    types = new[] { new { id = "t-unit", slug = "unit", name = "Unit" } }
+                }
+            };
+
+        private static string Envelope(object[] otherDocs, int page, int totalPages, int totalDocs)
+            => JsonSerializer.Serialize(new
+            {
+                leaders = new { docs = Array.Empty<object>(), totalDocs = 0, limit = 100, totalPages = 0, page },
+                bases = new { docs = Array.Empty<object>(), totalDocs = 0, limit = 100, totalPages = 0, page },
+                other = new { docs = otherDocs, totalDocs, limit = 100, totalPages, page }
+            });
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
-            Requests.Add(request.RequestUri!);
-            var query = HttpUtility.ParseQueryString(request.RequestUri!.Query);
-            var page = query["pagination[page]"];
+            var uri = request.RequestUri!;
+            if (uri.AbsolutePath.EndsWith("/card-database/filters", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"sets":[]}""", Encoding.UTF8, "application/json")
+                });
+            }
+
+            Requests.Add(uri);
+            var query = HttpUtility.ParseQueryString(uri.Query);
+            var page = query["page"];
             if (page == "2" && failure == "http")
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
+
             string json = page == "2" ? failure switch
             {
-                "none" => JsonSerializer.Serialize(new
-                {
-                    data = new[] { Record(2, "Second page", "NEW", "two") },
-                    meta = new { pagination = new { page = 2, pageSize = 1, pageCount = 2, total = 2 } }
-                }),
-                "missing-data" => """{"meta":{"pagination":{"page":2,"pageSize":1,"pageCount":2,"total":2}}}""",
-                "missing-pagination" => """{"data":[]}""",
-                "wrong-page" => """{"data":[],"meta":{"pagination":{"page":1,"pageSize":1,"pageCount":2,"total":2}}}""",
-                "duplicate" => JsonSerializer.Serialize(new
-                {
-                    data = new[] { Record(1, "Repeated page", "SOR", "one") },
-                    meta = new { pagination = new { page = 2, pageSize = 1, pageCount = 2, total = 2 } }
-                }),
-                _ => """{"data":[],"meta":{"pagination":{"page":2,"pageSize":1,"pageCount":1,"total":2}}}"""
-            } : JsonSerializer.Serialize(new
-            {
-                data = new[] { Record(1, "First page", "SOR", "one") },
-                meta = new { pagination = new { page = 1, pageSize = 1, pageCount = 2, total = 2 } }
-            });
+                "none" => Envelope([PayloadDoc("p-2", 2, "Second page", "NEW", "two")], 2, 2, 2),
+                "missing-data" => """{"leaders":{"docs":[],"totalDocs":0,"limit":100,"totalPages":0,"page":2},"bases":{"docs":[],"totalDocs":0,"limit":100,"totalPages":0,"page":2},"other":{"totalDocs":2,"limit":100,"totalPages":2,"page":2}}""",
+                "missing-pagination" => """{"leaders":{"docs":[]},"bases":{"docs":[]},"other":{"docs":[]}}""",
+                "wrong-page" => Envelope([], 1, 2, 2),
+                "duplicate" => Envelope([PayloadDoc("p-1", 1, "Repeated page", "SOR", "one")], 2, 2, 2),
+                _ => Envelope([], 2, 1, 2)
+            } : Envelope([PayloadDoc("p-1", 1, "First page", "SOR", "one")], 1, 2, 2);
+
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(json, Encoding.UTF8, "application/json")

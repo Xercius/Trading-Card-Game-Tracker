@@ -1,6 +1,10 @@
+using System.Globalization;
 using System.Net;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using System.Web;
 
 namespace api.Importing;
@@ -9,30 +13,30 @@ namespace api.Importing;
 // Public contract
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// <summary>Filter parameters forwarded to the SWU card-list endpoint.</summary>
+/// <summary>Filter parameters forwarded to the SWU card-database endpoint.</summary>
 internal sealed record SWUCardFilter(
     string? ExpansionCode = null,
-    int? ExpansionId = null,
+    string? ExpansionId = null,
     DateTimeOffset? UpdatedSince = null);
 
 /// <summary>HTTP client abstraction for the Star Wars: Unlimited card-data API.</summary>
 internal interface ISWUApiClient
 {
     /// <summary>
-    /// Fetches all cards that match <paramref name="filter"/>, paging through every
-    /// page of the Strapi endpoint automatically.
+    /// Fetches all card printings that match <paramref name="filter"/>, paging through every
+    /// page of the Payload CMS card-database endpoint automatically.
     /// </summary>
     /// <param name="filter">Expansion and date-range constraints.</param>
     /// <param name="ct">Propagated cancellation token.</param>
-    /// <returns>All matching <see cref="StrapiRecord"/> objects in ascending <c>updatedAt</c> order.</returns>
+    /// <returns>All matching normalized <see cref="StrapiRecord"/> objects.</returns>
     Task<IReadOnlyList<StrapiRecord>> GetAllCardsAsync(SWUCardFilter filter, CancellationToken ct = default);
 
     /// <summary>
-    /// Resolves an expansion code (e.g. <c>"SOR"</c>) to its internal Strapi numeric ID.
-    /// Returns <c>null</c> if the lookup request fails for any reason, allowing callers to
-    /// fall back to code-based filtering.
+    /// Resolves an expansion code or name (e.g. <c>"SOR"</c> or <c>"Spark of Rebellion"</c>)
+    /// to its internal Payload CMS set ID. Returns <c>null</c> if the lookup request fails
+    /// or no match is found, allowing callers to fall back to client-side code filtering.
     /// </summary>
-    Task<int?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default);
+    Task<string?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default);
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -40,20 +44,24 @@ internal interface ISWUApiClient
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// <summary>
-/// Dedicated HTTP client for the Star Wars: Unlimited card-data API
-/// (<c>https://admin.starwarsunlimited.com/api/</c>).
+/// Dedicated HTTP client for the Star Wars: Unlimited official Payload CMS API
+/// (<c>https://back.starwarsunlimited.com/api/</c>).
 /// <para>
-/// Handles authentication (currently none required), transparent pagination
-/// across all Strapi pages, and automatic retry on HTTP 429 responses using
-/// exponential back-off.
+/// Fetches all printings from <c>card-database/cards</c> using bounded concurrency across
+/// pages, adapts Payload CMS documents into <see cref="StrapiRecord"/> for the shared
+/// importer pipeline, and automatically retries transient HTTP 429/502/503/504 responses
+/// using exponential back-off.
 /// </para>
 /// </summary>
-internal sealed class SWUApiClient : ISWUApiClient
+internal sealed partial class SWUApiClient : ISWUApiClient
 {
     private const int PageSize = 100;
     private const int MaxRetries = 3;
+    private const int MaxConcurrentPages = 4;
 
     private readonly HttpClient _http;
+    private readonly TimeSpan _retryBaseDelay;
+
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         PropertyNameCaseInsensitive = true,
@@ -61,8 +69,14 @@ internal sealed class SWUApiClient : ISWUApiClient
 
     /// <summary>Initialises the client using the typed <see cref="HttpClient"/> injected by DI.</summary>
     public SWUApiClient(HttpClient http)
+        : this(http, TimeSpan.FromSeconds(1))
+    {
+    }
+
+    internal SWUApiClient(HttpClient http, TimeSpan retryBaseDelay)
     {
         _http = http;
+        _retryBaseDelay = retryBaseDelay;
     }
 
     /// <inheritdoc/>
@@ -70,56 +84,103 @@ internal sealed class SWUApiClient : ISWUApiClient
         SWUCardFilter filter,
         CancellationToken ct = default)
     {
-        var all = new List<StrapiRecord>();
-        var sourceIds = new HashSet<int>();
-        int page = 1;
-        int pageCount = 1;
-        int? total = null;
+        ct.ThrowIfCancellationRequested();
 
-        while (page <= pageCount)
+        var firstPage = await FetchCardDatabasePageAsync(filter, page: 1, ct);
+        ValidateFirstPage(firstPage);
+
+        var expectedLeaders = firstPage.Leaders!;
+        var expectedBases = firstPage.Bases!;
+        var expectedOther = firstPage.Other!;
+
+        int maxPages = Math.Max(
+            expectedLeaders.TotalPages,
+            Math.Max(expectedBases.TotalPages, expectedOther.TotalPages));
+
+        if (maxPages == 0)
+            return [];
+
+        var pages = new PayloadCardDatabaseResponse[maxPages];
+        pages[0] = firstPage;
+
+        if (maxPages > 1)
         {
-            var qs = BuildCardListQuery(filter, page);
-            var paged = await FetchPageAsync($"card-list?{qs}", ct);
-
-            var pagination = paged.Meta?.Pagination;
-            if (paged.Data is null || pagination is null
-                || pagination.Page != page || pagination.PageSize <= 0
-                || pagination.PageCount < 0 || pagination.Total < 0
-                || (pagination.PageCount == 0 && (pagination.Total != 0 || paged.Data.Count != 0))
-                || (pagination.PageCount > 0 && pagination.PageCount < page)
-                || (page > 1 && pagination.PageCount != pageCount)
-                || (total is not null && pagination.Total != total)
-                || paged.Data.Count > pagination.PageSize
-                || (pagination.Total > 0 && paged.Data.Count == 0))
-                throw new InvalidOperationException("Invalid pagination response from Star Wars: Unlimited API.");
-
-            pageCount = pagination.PageCount;
-            total = pagination.Total;
-            if (paged.Data.Any(record => record is { Id: > 0 } && !sourceIds.Add(record.Id)))
-                throw new InvalidOperationException("Repeated card identity in Star Wars: Unlimited API pagination.");
-            all.AddRange(paged.Data);
-
-            page++;
+            using var gate = new SemaphoreSlim(MaxConcurrentPages, MaxConcurrentPages);
+            var tasks = Enumerable.Range(2, maxPages - 1).Select(async pageNumber =>
+            {
+                await gate.WaitAsync(ct);
+                try
+                {
+                    var pageResponse = await FetchCardDatabasePageAsync(filter, pageNumber, ct);
+                    ValidateSubsequentPage(pageResponse, pageNumber, expectedLeaders, expectedBases, expectedOther);
+                    pages[pageNumber - 1] = pageResponse;
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            });
+            await Task.WhenAll(tasks);
         }
 
-        if (all.Count != total)
-            throw new InvalidOperationException("Incomplete pagination response from Star Wars: Unlimited API.");
+        var seenIds = new HashSet<string>(StringComparer.Ordinal);
+        int leadersCount = 0;
+        int basesCount = 0;
+        int otherCount = 0;
+        var allDocs = new List<PayloadPrintingDoc>(
+            expectedLeaders.TotalDocs + expectedBases.TotalDocs + expectedOther.TotalDocs);
 
-        return all;
+        foreach (var page in pages)
+        {
+            CollectBucket(page.Leaders!.Docs!, ref leadersCount, seenIds, allDocs);
+            CollectBucket(page.Bases!.Docs!, ref basesCount, seenIds, allDocs);
+            CollectBucket(page.Other!.Docs!, ref otherCount, seenIds, allDocs);
+        }
+
+        if (leadersCount != expectedLeaders.TotalDocs
+            || basesCount != expectedBases.TotalDocs
+            || otherCount != expectedOther.TotalDocs)
+        {
+            throw new InvalidOperationException("Incomplete pagination response from Star Wars: Unlimited API.");
+        }
+
+        IEnumerable<PayloadPrintingDoc> filtered = allDocs;
+        if (string.IsNullOrWhiteSpace(filter.ExpansionId) && !string.IsNullOrWhiteSpace(filter.ExpansionCode))
+        {
+            var code = filter.ExpansionCode.Trim();
+            filtered = filtered.Where(doc =>
+                string.Equals(doc.Set?.Code?.Trim(), code, StringComparison.OrdinalIgnoreCase));
+        }
+
+        if (filter.UpdatedSince is { } since)
+        {
+            filtered = filtered.Where(doc =>
+            {
+                var updated = doc.UpdatedAt ?? doc.Card?.UpdatedAt;
+                return updated is null || updated > since;
+            });
+        }
+
+        return filtered.Select(MapToStrapiRecord).ToList();
     }
 
     /// <inheritdoc/>
-    public async Task<int?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
+    public async Task<string?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
     {
+        if (string.IsNullOrWhiteSpace(code))
+            return null;
+
         try
         {
-            var qs = HttpUtility.ParseQueryString(string.Empty);
-            qs["locale"] = "en";
-            qs["filters[expansion][code][$eq]"] = code;
-            qs["pagination[pageSize]"] = "1";
+            var normalized = code.Trim();
+            var filters = await FetchJsonAsync<PayloadFiltersResponse>("card-database/filters?locale=en", ct);
+            var match = filters.Sets?.FirstOrDefault(set =>
+                string.Equals(set.Code?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(set.Id?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(set.Value?.Trim(), normalized, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(set.Label?.Trim(), normalized, StringComparison.OrdinalIgnoreCase));
 
-            var paged = await FetchPageAsync($"card-list?{qs}", ct);
-            return paged.Data?.FirstOrDefault()?.Attributes?.Expansion?.Data?.Id;
+            return string.IsNullOrWhiteSpace(match?.Value) ? match?.Id : match.Value;
         }
         catch (OperationCanceledException)
         {
@@ -132,50 +193,45 @@ internal sealed class SWUApiClient : ISWUApiClient
     }
 
     // ──────────────────────────────────────────────────────────────────────────
-    // Helpers
+    // Pagination & HTTP helpers
     // ──────────────────────────────────────────────────────────────────────────
 
-    /// <summary>Builds the query string for one page of the card-list endpoint.</summary>
-    private static string BuildCardListQuery(SWUCardFilter filter, int page)
+    private static string BuildCardDatabaseQuery(SWUCardFilter filter, int page)
     {
         var qs = HttpUtility.ParseQueryString(string.Empty);
         qs["locale"] = "en";
+        qs["filters[printingType]"] = "all";
 
-        if (filter.ExpansionId is { } id)
-            qs["filters[expansion][id][$eq]"] = id.ToString();
-        else if (filter.ExpansionCode is { } code)
-            qs["filters[expansion][code][$eq]"] = code;
+        if (!string.IsNullOrWhiteSpace(filter.ExpansionId))
+            qs["filters[sets]"] = filter.ExpansionId.Trim();
 
-        if (filter.UpdatedSince is { } since)
-            qs["filters[updatedAt][$gt]"] = since.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
-
-        qs["pagination[page]"] = page.ToString();
-        qs["pagination[pageSize]"] = PageSize.ToString();
-        qs["sort[0]"] = "updatedAt:asc";
-        qs["sort[1]"] = "cardNumber:asc";
-        qs["sort[2]"] = "id:asc";
-
+        qs["limit"] = PageSize.ToString(CultureInfo.InvariantCulture);
+        qs["page"] = page.ToString(CultureInfo.InvariantCulture);
         return qs.ToString()!;
     }
 
-    /// <summary>
-    /// Sends a GET request to <paramref name="relativeUrl"/> and deserialises the Strapi
-    /// response, retrying on HTTP 429 with exponential back-off.
-    /// Throws <see cref="HttpRequestException"/> for all other non-success responses.
-    /// </summary>
-    private async Task<StrapiPagedResponse> FetchPageAsync(string relativeUrl, CancellationToken ct)
+    private Task<PayloadCardDatabaseResponse> FetchCardDatabasePageAsync(
+        SWUCardFilter filter,
+        int page,
+        CancellationToken ct)
+    {
+        var qs = BuildCardDatabaseQuery(filter, page);
+        return FetchJsonAsync<PayloadCardDatabaseResponse>($"card-database/cards?{qs}", ct);
+    }
+
+    private async Task<T> FetchJsonAsync<T>(string relativeUrl, CancellationToken ct)
     {
         int attempt = 0;
         while (true)
         {
             using var response = await _http.GetAsync(relativeUrl, HttpCompletionOption.ResponseHeadersRead, ct);
 
-            if (response.StatusCode == HttpStatusCode.TooManyRequests && attempt < MaxRetries)
+            if (IsRetryableStatus(response.StatusCode) && attempt < MaxRetries)
             {
-                // Respect Retry-After header if present; otherwise use exponential back-off.
                 var delay = response.Headers.RetryAfter?.Delta
-                    ?? TimeSpan.FromSeconds(Math.Pow(2, attempt));
-                await Task.Delay(delay, ct);
+                    ?? TimeSpan.FromMilliseconds(_retryBaseDelay.TotalMilliseconds * Math.Pow(2, attempt));
+                if (delay > TimeSpan.Zero)
+                    await Task.Delay(delay, ct);
                 attempt++;
                 continue;
             }
@@ -184,10 +240,298 @@ internal sealed class SWUApiClient : ISWUApiClient
             response.EnsureSuccessStatusCode();
             await using var stream = await response.Content.ReadAsStreamAsync(ct);
             var bytes = await ImportHttpGuard.ReadStreamWithLimitAsync(stream, ImportHttpGuard.DefaultMaxJsonBytes, ct);
-            return JsonSerializer.Deserialize<StrapiPagedResponse>(bytes, JsonOptions)
+            return JsonSerializer.Deserialize<T>(bytes, JsonOptions)
                    ?? throw new InvalidOperationException("Empty response from Star Wars: Unlimited API.");
         }
     }
+
+    private static bool IsRetryableStatus(HttpStatusCode statusCode)
+        => statusCode is HttpStatusCode.TooManyRequests
+            or HttpStatusCode.BadGateway
+            or HttpStatusCode.ServiceUnavailable
+            or HttpStatusCode.GatewayTimeout;
+
+    private static void ValidateFirstPage(PayloadCardDatabaseResponse page)
+    {
+        ValidateBucketFirstPage(page.Leaders);
+        ValidateBucketFirstPage(page.Bases);
+        ValidateBucketFirstPage(page.Other);
+    }
+
+    private static void ValidateBucketFirstPage(PayloadPagedBucket? bucket)
+    {
+        if (bucket?.Docs is null
+            || bucket.Page != 1
+            || bucket.Limit <= 0
+            || bucket.TotalPages < 0
+            || bucket.TotalDocs < 0
+            || (bucket.TotalPages == 0 && (bucket.TotalDocs != 0 || bucket.Docs.Count != 0))
+            || bucket.Docs.Count > bucket.Limit
+            || (bucket.TotalDocs > 0 && bucket.Docs.Count == 0))
+        {
+            throw new InvalidOperationException("Invalid pagination response from Star Wars: Unlimited API.");
+        }
+    }
+
+    private static void ValidateSubsequentPage(
+        PayloadCardDatabaseResponse response,
+        int expectedPage,
+        PayloadPagedBucket expectedLeaders,
+        PayloadPagedBucket expectedBases,
+        PayloadPagedBucket expectedOther)
+    {
+        ValidateBucketSubsequentPage(response.Leaders, expectedPage, expectedLeaders);
+        ValidateBucketSubsequentPage(response.Bases, expectedPage, expectedBases);
+        ValidateBucketSubsequentPage(response.Other, expectedPage, expectedOther);
+    }
+
+    private static void ValidateBucketSubsequentPage(
+        PayloadPagedBucket? bucket,
+        int expectedPage,
+        PayloadPagedBucket firstPageBucket)
+    {
+        if (bucket?.Docs is null
+            || bucket.Page != expectedPage
+            || bucket.Limit <= 0
+            || bucket.TotalPages != firstPageBucket.TotalPages
+            || bucket.TotalDocs != firstPageBucket.TotalDocs
+            || bucket.Docs.Count > bucket.Limit
+            || (expectedPage <= firstPageBucket.TotalPages && firstPageBucket.TotalDocs > 0 && bucket.Docs.Count == 0)
+            || (expectedPage > firstPageBucket.TotalPages && bucket.Docs.Count != 0))
+        {
+            throw new InvalidOperationException("Invalid pagination response from Star Wars: Unlimited API.");
+        }
+    }
+
+    private static void CollectBucket(
+        List<PayloadPrintingDoc> docs,
+        ref int bucketCount,
+        HashSet<string> seenIds,
+        List<PayloadPrintingDoc> target)
+    {
+        foreach (var doc in docs)
+        {
+            var identityKey = !string.IsNullOrWhiteSpace(doc.Id)
+                ? doc.Id.Trim()
+                : doc.LegacyId is > 0 ? $"legacy:{doc.LegacyId.Value}" : null;
+
+            if (identityKey is not null && !seenIds.Add(identityKey))
+                throw new InvalidOperationException("Repeated card identity in Star Wars: Unlimited API pagination.");
+
+            target.Add(doc);
+            bucketCount++;
+        }
+    }
+
+    // ──────────────────────────────────────────────────────────────────────────
+    // Payload CMS -> StrapiRecord adapter
+    // ──────────────────────────────────────────────────────────────────────────
+
+    internal static StrapiRecord MapToStrapiRecord(PayloadPrintingDoc doc)
+    {
+        var card = doc.Card ?? throw new InvalidOperationException($"SWU printing '{doc.Id}' is missing its card payload.");
+
+        int sourceId = doc.LegacyId is > 0
+            ? doc.LegacyId.Value
+            : ComputeDeterministicPositiveId(!string.IsNullOrWhiteSpace(doc.Id) ? doc.Id : $"{card.CardUid}:{doc.Set?.Code}:{doc.CardNumber}");
+
+        string? baseCardUid = string.IsNullOrWhiteSpace(card.CardUid) ? null : card.CardUid.Trim();
+        string? printingUid = !string.IsNullOrWhiteSpace(doc.LegacyUid)
+            ? doc.LegacyUid.Trim()
+            : (doc.IsDefault && baseCardUid is not null
+                ? baseCardUid
+                : (!string.IsNullOrWhiteSpace(doc.Id) ? $"payload:{doc.Id.Trim()}" : baseCardUid));
+
+        string variantName = !string.IsNullOrWhiteSpace(doc.VariantType?.Name)
+            ? doc.VariantType.Name.Trim()
+            : (doc.HasFoil ? "Standard Foil" : "Standard");
+        bool isFoil = doc.HasFoil || variantName.Contains("Foil", StringComparison.OrdinalIgnoreCase);
+
+        var variantTypes = new StrapiRelationList<SwuVariantTypeAttributes>(
+        [
+            new StrapiRelationData<SwuVariantTypeAttributes>(
+                0,
+                new SwuVariantTypeAttributes(variantName, doc.VariantType?.Slug, isFoil))
+        ]);
+
+        StrapiRelation<SwuVariantRefAttributes>? variantOf = null;
+        StrapiRelation<SwuVariantRefAttributes>? reprintOf = null;
+        if (!doc.IsDefault && baseCardUid is not null && !string.Equals(printingUid, baseCardUid, StringComparison.Ordinal))
+        {
+            var refRelation = new StrapiRelation<SwuVariantRefAttributes>(
+                new StrapiRelationData<SwuVariantRefAttributes>(
+                    card.LegacyId ?? 0,
+                    new SwuVariantRefAttributes(card.Title, baseCardUid)));
+            if (string.Equals(doc.PrintingType?.Slug, "reprint", StringComparison.OrdinalIgnoreCase))
+                reprintOf = refRelation;
+            else
+                variantOf = refRelation;
+        }
+
+        DateOnly? releaseDate = doc.Set?.ReleaseDate is { } rd
+            ? DateOnly.FromDateTime(rd.UtcDateTime)
+            : null;
+        var expansion = doc.Set is null
+            ? null
+            : new StrapiRelation<SwuExpansionAttributes>(
+                new StrapiRelationData<SwuExpansionAttributes>(
+                    doc.Set.LegacyId ?? 0,
+                    new SwuExpansionAttributes(doc.Set.Name, doc.Set.Code, releaseDate)));
+
+        var rarity = doc.Rarity is null || string.IsNullOrWhiteSpace(doc.Rarity.Name)
+            ? null
+            : new SwuRarityAttributes(doc.Rarity.Name.Trim(), doc.Rarity.Code?.Trim());
+
+        var primaryType = card.Types?.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Name));
+        var secondaryType = card.Types?.Where(t => !string.IsNullOrWhiteSpace(t.Name)).Skip(1).FirstOrDefault()
+            ?? card.Reverse?.Types?.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Name)
+                && !string.Equals(t.Name, primaryType?.Name, StringComparison.OrdinalIgnoreCase));
+
+        var typeRel = primaryType is null
+            ? null
+            : new StrapiRelation<SwuTypeAttributes>(
+                new StrapiRelationData<SwuTypeAttributes>(0, new SwuTypeAttributes(primaryType.Name, primaryType.Name)));
+        var type2Rel = secondaryType is null
+            ? null
+            : new StrapiRelation<SwuTypeAttributes>(
+                new StrapiRelationData<SwuTypeAttributes>(0, new SwuTypeAttributes(secondaryType.Name, secondaryType.Name)));
+
+        var sourceAspects = card.Aspects is { Count: > 0 } ? card.Aspects : card.Reverse?.Aspects;
+        var aspectDetails = sourceAspects?
+            .Where(a => !string.IsNullOrWhiteSpace(a.Name))
+            .Select(a => new SwuAspectAttributes(a.Name!.Trim()))
+            .ToArray();
+
+        var sourceArenas = card.Arenas is { Count: > 0 } ? card.Arenas : card.Reverse?.Arenas;
+        var arenas = sourceArenas?
+            .Where(a => !string.IsNullOrWhiteSpace(a.Name))
+            .Select(a => a.Name!.Trim())
+            .ToArray();
+
+        var sourceTraits = card.Traits is { Count: > 0 } ? card.Traits : card.Reverse?.Traits;
+        var traits = sourceTraits?
+            .Where(t => !string.IsNullOrWhiteSpace(t.Name))
+            .Select(t => t.Name!.Trim())
+            .ToArray();
+
+        var sourceKeywords = card.Keywords is { Count: > 0 } ? card.Keywords : card.Reverse?.Keywords;
+        var keywords = sourceKeywords?
+            .Where(k => !string.IsNullOrWhiteSpace(k.Name))
+            .Select(k => k.Name!.Trim())
+            .ToArray();
+
+        string? textStyled = NormalizeHtml(card.AbilityTextHtml);
+        string? text = StripHtml(textStyled);
+        string? epicActionStyled = NormalizeHtml(card.AuxiliaryTextHtml);
+        string? epicAction = StripHtml(epicActionStyled);
+        string? deployBoxStyled = NormalizeHtml(card.Reverse?.AbilityTextHtml);
+        string? deployBox = StripHtml(deployBoxStyled);
+
+        var artFront = ToImageRelation(doc.CardImage?.Url);
+        var artBack = ToImageRelation(doc.Reverse?.CardImage?.Url);
+
+        bool? artFrontHorizontal = string.IsNullOrWhiteSpace(doc.Orientation)
+            ? null
+            : string.Equals(doc.Orientation.Trim(), "horizontal", StringComparison.OrdinalIgnoreCase);
+        bool? artBackHorizontal = string.IsNullOrWhiteSpace(doc.Reverse?.Orientation)
+            ? null
+            : string.Equals(doc.Reverse.Orientation.Trim(), "horizontal", StringComparison.OrdinalIgnoreCase);
+
+        var attributes = new SwuCardAttributes(
+            Title: card.Title,
+            Subtitle: card.Subtitle,
+            CardUid: printingUid,
+            SerialCode: doc.ImportId,
+            Locale: string.IsNullOrWhiteSpace(doc.Locale) ? "en" : doc.Locale,
+            CardNumber: doc.CardNumber,
+            RarityDetails: rarity,
+            Text: text,
+            Artist: doc.Artist?.Name,
+            Cost: card.Cost ?? card.Reverse?.Cost,
+            Power: card.Power ?? card.Reverse?.Power,
+            Health: card.Hp ?? card.Reverse?.Hp,
+            Arena: arenas?.FirstOrDefault(),
+            AspectDetails: aspectDetails,
+            Traits: traits,
+            Keywords: keywords,
+            CreatedAt: doc.CreatedAt,
+            UpdatedAt: doc.UpdatedAt ?? card.UpdatedAt,
+            PublishedAt: null,
+            Type: typeRel,
+            Expansion: expansion,
+            VariantTypes: variantTypes,
+            VariantOf: variantOf,
+            ReprintOf: reprintOf,
+            ArtFront: artFront,
+            ArtBack: artBack,
+            TextStyled: textStyled,
+            Type2: type2Rel,
+            Arenas: arenas,
+            AspectDuplicateDetails: null,
+            ArtFrontHorizontal: artFrontHorizontal,
+            ArtBackHorizontal: artBackHorizontal,
+            Hp: card.Hp ?? card.Reverse?.Hp,
+            DeployBox: deployBox,
+            DeployBoxStyled: deployBoxStyled,
+            EpicAction: epicAction,
+            EpicActionStyled: epicActionStyled,
+            Hyperspace: variantName.Contains("Hyperspace", StringComparison.OrdinalIgnoreCase),
+            Showcase: variantName.Contains("Showcase", StringComparison.OrdinalIgnoreCase),
+            UpgradeHp: card.UpgradedHp,
+            UpgradePower: card.UpgradedPower);
+
+        return new StrapiRecord(sourceId, attributes);
+    }
+
+    private static StrapiRelation<SwuImageAttributes>? ToImageRelation(string? url)
+    {
+        if (string.IsNullOrWhiteSpace(url))
+            return null;
+
+        return new StrapiRelation<SwuImageAttributes>(
+            new StrapiRelationData<SwuImageAttributes>(0, new SwuImageAttributes(url.Trim(), null)));
+    }
+
+    private static int ComputeDeterministicPositiveId(string seed)
+    {
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(seed));
+        int value = BitConverter.ToInt32(hash, 0) & int.MaxValue;
+        return value == 0 ? 1 : value;
+    }
+
+    private static string? NormalizeHtml(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html))
+            return null;
+
+        var stripped = StripHtml(html);
+        return string.IsNullOrWhiteSpace(stripped) ? null : html.Trim();
+    }
+
+    private static string? StripHtml(string? html)
+    {
+        if (string.IsNullOrWhiteSpace(html))
+            return null;
+
+        var withBreaks = BlockTagRegex().Replace(html, "\n");
+        var withoutTags = HtmlTagRegex().Replace(withBreaks, string.Empty);
+        var decoded = WebUtility.HtmlDecode(withoutTags);
+        var lines = decoded
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => WhitespaceRegex().Replace(line, " ").Trim())
+            .Where(line => line.Length > 0);
+        var result = string.Join("\n", lines);
+        return result.Length == 0 ? null : result;
+    }
+
+    [GeneratedRegex(@"</(?:p|div|li|br)\s*>|<br\s*/?>", RegexOptions.IgnoreCase)]
+    private static partial Regex BlockTagRegex();
+
+    [GeneratedRegex(@"<[^>]+>")]
+    private static partial Regex HtmlTagRegex();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex WhitespaceRegex();
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -501,3 +845,209 @@ internal sealed record SwuImageFormats(
 
 internal sealed record SwuImageFormat(
     [property: JsonPropertyName("url")] string? Url);
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Payload CMS response models (internal; adapted into StrapiRecord above)
+// ──────────────────────────────────────────────────────────────────────────────
+
+internal sealed record PayloadCardDatabaseResponse(
+    [property: JsonPropertyName("leaders")] PayloadPagedBucket? Leaders,
+    [property: JsonPropertyName("bases")] PayloadPagedBucket? Bases,
+    [property: JsonPropertyName("other")] PayloadPagedBucket? Other);
+
+internal sealed record PayloadPagedBucket(
+    [property: JsonPropertyName("docs")] List<PayloadPrintingDoc>? Docs,
+    [property: JsonRequired]
+    [property: JsonPropertyName("totalDocs")] int TotalDocs,
+    [property: JsonRequired]
+    [property: JsonPropertyName("limit")] int Limit,
+    [property: JsonRequired]
+    [property: JsonPropertyName("totalPages")] int TotalPages,
+    [property: JsonRequired]
+    [property: JsonPropertyName("page")] int Page);
+
+internal sealed record PayloadPrintingDoc(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("legacyId")] int? LegacyId,
+    [property: JsonPropertyName("legacyUid")] string? LegacyUid,
+    [property: JsonPropertyName("importId")] string? ImportId,
+    [property: JsonPropertyName("isDefault")] bool IsDefault,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("cardNumber")] int? CardNumber,
+    [property: JsonPropertyName("orientation")] string? Orientation,
+    [property: JsonPropertyName("hasFoil")] bool HasFoil,
+    [property: JsonPropertyName("locale")] string? Locale,
+    [property: JsonPropertyName("createdAt")] DateTimeOffset? CreatedAt,
+    [property: JsonPropertyName("updatedAt")] DateTimeOffset? UpdatedAt,
+    [property: JsonPropertyName("card")] PayloadCardDoc? Card,
+    [property: JsonConverter(typeof(FlexibleObjectOrIdConverter<PayloadSetDoc>))]
+    [property: JsonPropertyName("set")] PayloadSetDoc? Set,
+    [property: JsonConverter(typeof(FlexibleObjectOrIdConverter<PayloadRarityDoc>))]
+    [property: JsonPropertyName("rarity")] PayloadRarityDoc? Rarity,
+    [property: JsonConverter(typeof(FlexibleObjectOrIdConverter<PayloadNamedRef>))]
+    [property: JsonPropertyName("variantType")] PayloadNamedRef? VariantType,
+    [property: JsonConverter(typeof(FlexibleObjectOrIdConverter<PayloadNamedRef>))]
+    [property: JsonPropertyName("printingType")] PayloadNamedRef? PrintingType,
+    [property: JsonConverter(typeof(FlexibleObjectOrIdConverter<PayloadNamedRef>))]
+    [property: JsonPropertyName("artist")] PayloadNamedRef? Artist,
+    [property: JsonConverter(typeof(FlexibleObjectOrIdConverter<PayloadMediaDoc>))]
+    [property: JsonPropertyName("cardImage")] PayloadMediaDoc? CardImage,
+    [property: JsonPropertyName("reverse")] PayloadPrintingReverseDoc? Reverse);
+
+internal sealed record PayloadPrintingReverseDoc(
+    [property: JsonConverter(typeof(FlexibleObjectOrIdConverter<PayloadMediaDoc>))]
+    [property: JsonPropertyName("cardImage")] PayloadMediaDoc? CardImage,
+    [property: JsonPropertyName("orientation")] string? Orientation,
+    [property: JsonPropertyName("hasFoil")] bool? HasFoil);
+
+internal sealed record PayloadCardDoc(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("cardUID")] string? CardUid,
+    [property: JsonPropertyName("legacyId")] int? LegacyId,
+    [property: JsonPropertyName("title")] string? Title,
+    [property: JsonPropertyName("subtitle")] string? Subtitle,
+    [property: JsonPropertyName("unique")] bool? Unique,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("cost")] int? Cost,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("power")] int? Power,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("hp")] int? Hp,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("upgradedPower")] int? UpgradedPower,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("upgradedHp")] int? UpgradedHp,
+    [property: JsonPropertyName("abilityText_html")] string? AbilityTextHtml,
+    [property: JsonPropertyName("auxiliaryText_html")] string? AuxiliaryTextHtml,
+    [property: JsonPropertyName("updatedAt")] DateTimeOffset? UpdatedAt,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("types")] List<PayloadNamedRef>? Types,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("arenas")] List<PayloadNamedRef>? Arenas,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("aspects")] List<PayloadNamedRef>? Aspects,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("traits")] List<PayloadNamedRef>? Traits,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("keywords")] List<PayloadNamedRef>? Keywords,
+    [property: JsonPropertyName("reverse")] PayloadReverseCardDoc? Reverse);
+
+internal sealed record PayloadReverseCardDoc(
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("cost")] int? Cost,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("power")] int? Power,
+    [property: JsonConverter(typeof(FlexibleNullableIntConverter))]
+    [property: JsonPropertyName("hp")] int? Hp,
+    [property: JsonPropertyName("abilityText_html")] string? AbilityTextHtml,
+    [property: JsonPropertyName("auxiliaryText_html")] string? AuxiliaryTextHtml,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("types")] List<PayloadNamedRef>? Types,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("arenas")] List<PayloadNamedRef>? Arenas,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("aspects")] List<PayloadNamedRef>? Aspects,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("traits")] List<PayloadNamedRef>? Traits,
+    [property: JsonConverter(typeof(FlexibleNamedRefListConverter))]
+    [property: JsonPropertyName("keywords")] List<PayloadNamedRef>? Keywords);
+
+internal sealed record PayloadSetDoc(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("code")] string? Code,
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("legacyId")] int? LegacyId,
+    [property: JsonPropertyName("releaseDate")] DateTimeOffset? ReleaseDate);
+
+internal sealed record PayloadRarityDoc(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("name")] string? Name,
+    [property: JsonPropertyName("code")] string? Code,
+    [property: JsonPropertyName("slug")] string? Slug);
+
+internal sealed record PayloadNamedRef(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("slug")] string? Slug,
+    [property: JsonPropertyName("name")] string? Name);
+
+internal sealed record PayloadMediaDoc(
+    [property: JsonPropertyName("url")] string? Url);
+
+internal sealed record PayloadFiltersResponse(
+    [property: JsonPropertyName("sets")] List<PayloadFilterSetOption>? Sets);
+
+internal sealed record PayloadFilterSetOption(
+    [property: JsonPropertyName("id")] string? Id,
+    [property: JsonPropertyName("label")] string? Label,
+    [property: JsonPropertyName("value")] string? Value,
+    [property: JsonPropertyName("code")] string? Code);
+
+/// <summary>Parses nullable integers encoded as either JSON numbers or strings (e.g. "+2", "001").</summary>
+internal sealed class FlexibleNullableIntConverter : JsonConverter<int?>
+{
+    public override int? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null)
+            return null;
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetInt32(out var number))
+            return number;
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            var raw = reader.GetString()?.Trim();
+            if (string.IsNullOrEmpty(raw))
+                return null;
+            if (int.TryParse(raw, NumberStyles.Integer | NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out var parsed))
+                return parsed;
+            return null;
+        }
+        throw new JsonException($"Unexpected token {reader.TokenType} for nullable integer.");
+    }
+
+    public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
+    {
+        if (value.HasValue) writer.WriteNumberValue(value.Value);
+        else writer.WriteNullValue();
+    }
+}
+
+/// <summary>Deserializes a Payload relationship that may be a populated object or an unpopulated string ID.</summary>
+internal sealed class FlexibleObjectOrIdConverter<T> : JsonConverter<T?> where T : class
+{
+    public override T? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType is JsonTokenType.Null or JsonTokenType.String)
+            return null;
+        return JsonSerializer.Deserialize<T>(ref reader, options);
+    }
+
+    public override void Write(Utf8JsonWriter writer, T? value, JsonSerializerOptions options)
+        => JsonSerializer.Serialize(writer, value, options);
+}
+
+/// <summary>Deserializes a Payload relationship array whose items may be populated objects or bare string IDs.</summary>
+internal sealed class FlexibleNamedRefListConverter : JsonConverter<List<PayloadNamedRef>?>
+{
+    public override List<PayloadNamedRef>? Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Null)
+            return null;
+        if (reader.TokenType != JsonTokenType.StartArray)
+            throw new JsonException($"Expected array for named reference list, got {reader.TokenType}.");
+
+        var list = new List<PayloadNamedRef>();
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+        {
+            if (reader.TokenType == JsonTokenType.Null)
+                continue;
+            if (reader.TokenType == JsonTokenType.String)
+                continue;
+            var item = JsonSerializer.Deserialize<PayloadNamedRef>(ref reader, options);
+            if (item is not null)
+                list.Add(item);
+        }
+        return list;
+    }
+
+    public override void Write(Utf8JsonWriter writer, List<PayloadNamedRef>? value, JsonSerializerOptions options)
+        => JsonSerializer.Serialize(writer, value, options);
+}

@@ -12,6 +12,7 @@ using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Web;
 using Xunit;
 
@@ -488,7 +489,7 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
         await factory.ResetDatabaseAsync();
         using var handler = new FullCatalogHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid/api/") };
-        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http));
+        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http, TimeSpan.Zero));
         client.AsAdmin();
 
         for (int run = 0; run < 2; run++)
@@ -551,7 +552,7 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
         await factory.ResetDatabaseAsync();
         using var handler = new FullCatalogHandler(failure);
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid/api/") };
-        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http));
+        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http, TimeSpan.Zero));
         var checkpoint = new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero);
         if (forceFullSync)
         {
@@ -585,7 +586,7 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
         await factory.ResetDatabaseAsync();
         using var handler = new FullCatalogHandler("invalid-record");
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid/api/") };
-        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http));
+        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http, TimeSpan.Zero));
         client.AsAdmin();
         var first = await client.PostAsync("/api/admin/sync/star-wars-unlimited", content: null);
         Assert.Equal("Failed", (await first.Content.ReadFromJsonAsync<AdminSyncStatusResponse>())!.Status);
@@ -618,7 +619,7 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
         await factory.ResetDatabaseAsync();
         using var handler = new FullCatalogHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid/api/") };
-        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http));
+        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http, TimeSpan.Zero));
         var legacyCheckpoint = new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero);
         await SeedSwuSetAsync(services, "SOR");
         await SeedSyncHistoryAsync(services, "SOR", legacyCheckpoint);
@@ -677,7 +678,7 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
         await factory.ResetDatabaseAsync();
         using var handler = new FullCatalogHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid/api/") };
-        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http));
+        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http, TimeSpan.Zero));
         var checkpoint = new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero);
         await SeedSyncHistoryAsync(services, "", checkpoint, "swu-catalog");
         handler.ExpectedSince = checkpoint.AddMinutes(-1);
@@ -722,7 +723,7 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
         using var handler = new FullCatalogHandler();
         using var http = new HttpClient(handler) { BaseAddress = new Uri("https://example.invalid/api/") };
         var interceptor = new FailSyncSaveInterceptor(failCheckpoint);
-        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http), interceptor);
+        var (client, services, _) = CreateClientWithSwuApiClient(factory, new SWUApiClient(http, TimeSpan.Zero), interceptor);
         var checkpoint = new DateTimeOffset(2026, 7, 20, 10, 0, 0, TimeSpan.Zero);
         await SeedSyncHistoryAsync(services, "", checkpoint, "swu-catalog");
         handler.ExpectedSince = checkpoint.AddMinutes(-1);
@@ -1042,53 +1043,113 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
         internal DateTimeOffset? ExpectedSince { get; set; }
         internal bool IncludeNewExpansion { get; set; }
 
+        private static JsonNode BuildPayloadDoc(
+            int id,
+            string title,
+            string uid,
+            string serialCode,
+            string setCode,
+            string setName,
+            string? text = null,
+            DateTimeOffset? updatedAt = null)
+        {
+            return JsonSerializer.SerializeToNode(new
+            {
+                id = $"p-{id}",
+                legacyId = id,
+                legacyUid = uid,
+                importId = serialCode,
+                isDefault = true,
+                cardNumber = 1,
+                orientation = "vertical",
+                hasFoil = false,
+                locale = "en",
+                updatedAt = updatedAt ?? new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero),
+                set = new { id = $"set-{setCode}", code = setCode, name = setName, legacyId = id },
+                rarity = new { id = "r-special", name = "Special", code = "S" },
+                variantType = new { id = "vt-std", slug = "standard", name = "Standard" },
+                printingType = new { id = "pt-std", slug = "standard", name = "Original" },
+                card = new
+                {
+                    id = $"c-{id}",
+                    cardUID = uid,
+                    legacyId = id,
+                    title,
+                    abilityText_html = text is null ? null : $"<div class=\"payload-richtext\"><p>{text}</p></div>",
+                    updatedAt = updatedAt ?? new DateTimeOffset(2026, 12, 14, 12, 0, 0, TimeSpan.Zero),
+                    types = new[] { new { id = "t-unit", slug = "unit", name = "Unit" } },
+                    aspects = new[] { new { id = "a-vig", slug = "vigilance", name = "Vigilance" } },
+                    traits = new[] { new { id = "tr-reb", slug = "rebel", name = "Rebel" } },
+                    keywords = new[] { new { id = "kw-sen", slug = "sentinel", name = "Sentinel" } }
+                }
+            })!;
+        }
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             var query = HttpUtility.ParseQueryString(request.RequestUri!.Query);
-            Assert.DoesNotContain(query.AllKeys, key => key?.StartsWith("filters[expansion]", StringComparison.Ordinal) == true);
-            Assert.Equal(ExpectedSince?.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"), query["filters[updatedAt][$gt]"]);
-            int page = int.Parse(query["pagination[page]"]!);
-            Pages.Add(page);
+            Assert.Null(query["filters[sets]"]);
+            int page = int.Parse(query["page"]!);
             if (page == 2 && Failure == "http")
+            {
+                if (Pages.LastOrDefault() != 2)
+                    Pages.Add(page);
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadGateway));
-            StrapiRecord[] records = page == 2 && Failure == "incomplete" ? [] :
+            }
+            Pages.Add(page);
+
+            var updatedAt = ExpectedSince?.AddMinutes(5);
+            List<JsonNode> docs = page == 2 && Failure == "incomplete" ? [] :
             [
-                CreateRecord(page, page == 2 && Failure == "invalid-record" ? " " : $"Card {page}",
-                    $"uid-{page}", $"serial-{page}", page == 1 ? "SOR" : "NEW",
+                BuildPayloadDoc(
+                    page,
+                    page == 2 && Failure == "invalid-record" ? " " : $"Card {page}",
+                    $"uid-{page}",
+                    $"serial-{page}",
+                    page == 1 ? "SOR" : "NEW",
                     Failure == "invalid-expansion" && page == 2 ? "" : IncludeNewExpansion && page == 1 ? "Corrected expansion" : $"Expansion {page}",
-                    text: IncludeNewExpansion && page == 1 ? "Updated text" : null)
+                    text: IncludeNewExpansion && page == 1 ? "Updated text" : null,
+                    updatedAt: updatedAt)
             ];
             if (IncludeNewExpansion && page == 2)
-                records = [.. records, CreateRecord(3, "New expansion card", "uid-3", "serial-3", "NEXT", "Expansion 3")];
-            var response = JsonSerializer.SerializeToNode(new
+                docs.Add(BuildPayloadDoc(3, "New expansion card", "uid-3", "serial-3", "NEXT", "Expansion 3", updatedAt: updatedAt));
+
+            foreach (var doc in docs)
             {
-                data = records,
-                meta = new { pagination = new { page, pageSize = IncludeNewExpansion ? 2 : 1, pageCount = 2, total = IncludeNewExpansion ? 3 : 2 } }
-            })!;
-            foreach (var record in response["data"]!.AsArray())
-            {
-                var attributes = record!["attributes"]!;
-                attributes["rarity"] = JsonSerializer.SerializeToNode(new
-                {
-                    data = new { id = 22, attributes = new { name = "Special" } }
-                });
-                attributes["aspects"] = JsonSerializer.SerializeToNode(new
-                {
-                    data = new[] { new { id = 2, attributes = new { name = "Vigilance" } } }
-                });
-                attributes["traits"] = JsonSerializer.SerializeToNode(new
-                {
-                    data = new[] { new { id = 37, attributes = new { name = "Rebel" } } }
-                });
-                attributes["keywords"] = JsonSerializer.SerializeToNode(new
-                {
-                    data = new[] { new { id = 7, attributes = new { name = "Sentinel" } } }
-                });
                 if (page == 2 && Failure == "invalid-relationship")
-                    attributes["aspects"]!["data"]![0]!["attributes"]!["name"] = 42;
+                    doc["card"]!["aspects"]![0]!["name"] = 42;
                 if (page == 2 && Failure == "invalid-rarity")
-                    attributes["rarity"]!["data"]!["attributes"]!["name"] = 42;
+                    doc["rarity"]!["name"] = 42;
             }
+
+            var response = new JsonObject
+            {
+                ["leaders"] = new JsonObject
+                {
+                    ["docs"] = new JsonArray(),
+                    ["totalDocs"] = 0,
+                    ["limit"] = 100,
+                    ["totalPages"] = 0,
+                    ["page"] = page
+                },
+                ["bases"] = new JsonObject
+                {
+                    ["docs"] = new JsonArray(),
+                    ["totalDocs"] = 0,
+                    ["limit"] = 100,
+                    ["totalPages"] = 0,
+                    ["page"] = page
+                },
+                ["other"] = new JsonObject
+                {
+                    ["docs"] = new JsonArray(docs.ToArray()),
+                    ["totalDocs"] = IncludeNewExpansion ? 3 : 2,
+                    ["limit"] = IncludeNewExpansion ? 2 : 1,
+                    ["totalPages"] = 2,
+                    ["page"] = page
+                }
+            };
+
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = JsonContent.Create(response)
@@ -1113,7 +1174,7 @@ public sealed class AdminSyncControllerTests(CustomWebApplicationFactory factory
             return Task.FromResult(records);
         }
 
-        public Task<int?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default) =>
-            Task.FromResult<int?>(code == "SOR" ? 42 : null);
+        public Task<string?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default) =>
+            Task.FromResult<string?>(code == "SOR" ? "set-sor-id" : null);
     }
 }

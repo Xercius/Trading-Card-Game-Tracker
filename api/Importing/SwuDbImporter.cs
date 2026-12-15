@@ -6,8 +6,8 @@ using api.Models;
 namespace api.Importing;
 
 /// <summary>
-/// Imports Star Wars: Unlimited cards from the official card-list API at
-/// https://admin.starwarsunlimited.com/api/card-list (Strapi-based endpoint).
+/// Imports Star Wars: Unlimited cards from the official card database API at
+/// https://back.starwarsunlimited.com/api/card-database/cards (Payload CMS endpoint).
 /// The API is undocumented/internal and may change without notice.
 /// </summary>
 public sealed class SwuDbImporter : ISourceImporter
@@ -54,12 +54,12 @@ public sealed class SwuDbImporter : ISourceImporter
         }
 
         var expansionCode = options.SetCode!.Trim().ToUpperInvariant();
-        // Numeric expansion IDs are more reliable than code-based API filtering.
-        int? expansionId = await _client.TryResolveExpansionIdAsync(expansionCode, ct);
+        // Payload set IDs are more reliable than code-based filtering.
+        string? expansionId = await _client.TryResolveExpansionIdAsync(expansionCode, ct);
         if (expansionId is null)
         {
             summary.Messages.Add(
-                $"Warning: could not resolve numeric expansion ID for '{expansionCode}'; falling back to code-based filter.");
+                $"Warning: could not resolve expansion ID for '{expansionCode}'; falling back to code-based filter.");
         }
 
         var filter = new SWUCardFilter(
