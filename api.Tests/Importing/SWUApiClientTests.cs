@@ -1,93 +1,132 @@
-using api.Importing;
+using System.Collections.Concurrent;
 using System.Net;
 using System.Text;
 using System.Text.Json;
 using System.Web;
+using api.Importing;
 using Xunit;
 
 namespace api.Tests.Importing;
 
 /// <summary>
-/// Unit tests for <see cref="SWUApiClient"/> covering query-string construction,
-/// pagination, rate-limit retry behaviour, and error handling.
-/// All tests use stub <see cref="HttpMessageHandler"/> implementations so no real network
-/// calls are made.
+/// Unit tests for <see cref="SWUApiClient"/> covering Payload CMS query-string construction,
+/// concurrent multi-bucket pagination, card/printing adaptation, retry behaviour, and error handling.
+/// All tests use stub <see cref="HttpMessageHandler"/> implementations so no real network calls are made.
 /// </summary>
 public sealed class SWUApiClientTests
 {
-    private const string BaseAddress = "https://admin.starwarsunlimited.com/api/";
+    private const string BaseAddress = "https://back.starwarsunlimited.com/api/";
 
     // ─── helpers ────────────────────────────────────────────────────────────
 
     private static SWUApiClient CreateClient(HttpMessageHandler handler)
     {
         var http = new HttpClient(handler) { BaseAddress = new Uri(BaseAddress) };
-        return new SWUApiClient(http);
+        return new SWUApiClient(http, TimeSpan.Zero);
     }
 
-    private static string BuildStrapiPage(int page, int pageCount, int id = 1,
-        string title = "Test Card", string serialCode = "TC000001", int expansionId = 2)
-    {
-        var record = new
+    private static object BuildPrintingDoc(
+        string id,
+        string title,
+        int? legacyId = 1,
+        string? legacyUid = "uid-1",
+        string? cardUid = "card-uid-1",
+        bool isDefault = true,
+        string setCode = "SOR",
+        string setName = "Spark of Rebellion",
+        int? cardNumber = 1,
+        string? variantName = "Standard",
+        string? printingTypeSlug = "standard",
+        bool hasFoil = false,
+        string orientation = "vertical",
+        string? updatedAt = "2026-12-14T20:00:00.000Z")
+        => new
         {
             id,
-            attributes = new
+            legacyId,
+            legacyUid,
+            importId = $"IMP-{id}",
+            isDefault,
+            cardNumber,
+            orientation,
+            hasFoil,
+            locale = "en",
+            createdAt = "2026-11-25T16:38:59.782Z",
+            updatedAt,
+            set = new
             {
+                id = $"set-{setCode}",
+                code = setCode,
+                name = setName,
+                legacyId = 1,
+                releaseDate = "2024-03-08T00:00:00.000Z"
+            },
+            rarity = new { id = "r-1", name = "Common", code = "C" },
+            variantType = variantName is null ? null : new { id = "vt-1", slug = variantName.ToLowerInvariant().Replace(' ', '-'), name = variantName },
+            printingType = new { id = "pt-1", slug = printingTypeSlug, name = printingTypeSlug },
+            artist = new { id = "a-1", name = "Test Artist" },
+            cardImage = new { url = $"https://cdn.svc.asmodee.net/production-payload-swu/card_medias/{id}.png" },
+            reverse = (object?)null,
+            card = new
+            {
+                id = $"card-{id}",
+                cardUID = cardUid,
+                legacyId = legacyId ?? 99,
                 title,
                 subtitle = (string?)null,
-                cardUid = id.ToString(),
-                serialCode,
-                locale = "en",
-                cardNumber = id,
-                rarity = "Common",
-                text = (string?)null,
-                artist = (string?)null,
-                cost = (int?)null,
-                power = (int?)null,
-                health = (int?)null,
-                arena = (string?)null,
-                aspects = (string[]?)null,
-                traits = (string[]?)null,
-                keywords = (string[]?)null,
-                updatedAt = "2025-11-10T16:07:21.000Z",
-                type = new { data = new { id = 3, attributes = new { name = "Unit", value = "Unit" } } },
-                expansion = new
-                {
-                    data = new
-                    {
-                        id = expansionId,
-                        attributes = new { name = "Spark of Rebellion", code = "SOR" }
-                    }
-                },
-                variantTypes = new
-                {
-                    data = new[]
-                    {
-                        new { id = 46, attributes = new { name = "Standard", variantId = "01", foil = false } }
-                    }
-                },
-                variantOf = new { data = (object?)null },
-                reprintOf = new { data = (object?)null },
-                artFront = new { data = (object?)null },
-                artBack = new { data = (object?)null }
+                unique = true,
+                cost = 3,
+                power = 2,
+                hp = 4,
+                abilityText_html = "<div class=\"payload-richtext\"><p><strong>When Played:</strong> Draw a card.</p></div>",
+                auxiliaryText_html = "<div class=\"payload-richtext\"></div>",
+                updatedAt,
+                types = new[] { new { id = "t-1", slug = "unit", name = "Unit" } },
+                arenas = new[] { new { id = "ar-1", slug = "ground", name = "Ground" } },
+                aspects = new[] { new { id = "as-1", slug = "vigilance", name = "Vigilance" } },
+                traits = new[] { new { id = "tr-1", slug = "rebel", name = "Rebel" } },
+                keywords = new[] { new { id = "kw-1", slug = "sentinel", name = "Sentinel" } },
+                reverse = (object?)null
             }
         };
 
-        return System.Text.Json.JsonSerializer.Serialize(new
+    private static string BuildEnvelope(
+        object[]? leaders = null,
+        int leadersTotal = -1,
+        int leadersPages = -1,
+        object[]? bases = null,
+        int basesTotal = -1,
+        int basesPages = -1,
+        object[]? other = null,
+        int otherTotal = -1,
+        int otherPages = -1,
+        int page = 1,
+        int limit = 100)
+    {
+        leaders ??= [];
+        bases ??= [];
+        other ??= [];
+
+        int lTotal = leadersTotal >= 0 ? leadersTotal : leaders.Length;
+        int lPages = leadersPages >= 0 ? leadersPages : (lTotal > 0 ? 1 : 0);
+        int bTotal = basesTotal >= 0 ? basesTotal : bases.Length;
+        int bPages = basesPages >= 0 ? basesPages : (bTotal > 0 ? 1 : 0);
+        int oTotal = otherTotal >= 0 ? otherTotal : other.Length;
+        int oPages = otherPages >= 0 ? otherPages : (oTotal > 0 ? 1 : 0);
+
+        return JsonSerializer.Serialize(new
         {
-            data = new[] { record },
-            meta = new { pagination = new { page, pageSize = 1, pageCount, total = pageCount } }
+            leaders = new { docs = leaders, totalDocs = lTotal, limit, totalPages = lPages, page },
+            bases = new { docs = bases, totalDocs = bTotal, limit, totalPages = bPages, page },
+            other = new { docs = other, totalDocs = oTotal, limit, totalPages = oPages, page }
         });
     }
 
-    private static string EmptyPage(int page = 1)
-        => $"{{\"data\":[],\"meta\":{{\"pagination\":{{\"page\":{page},\"pageSize\":100,\"pageCount\":1,\"total\":0}}}}}}";
+    private static string EmptyEnvelope(int page = 1)
+        => BuildEnvelope(page: page);
 
-    // ─── CapturingHttpMessageHandler ────────────────────────────────────────
+    // ─── Handlers ───────────────────────────────────────────────────────────
 
-    /// <summary>
-    /// Records every outgoing request URL and returns a fixed JSON response.
-    /// </summary>
     private sealed class CapturingHandler(string responseJson) : HttpMessageHandler
     {
         public List<Uri> CapturedRequests { get; } = [];
@@ -102,17 +141,16 @@ public sealed class SWUApiClientTests
         }
     }
 
-    /// <summary>
-    /// Returns a different page response depending on the <c>pagination[page]</c> query parameter.
-    /// </summary>
-    private sealed class FakePagedHandler(Dictionary<int, string> pages) : HttpMessageHandler
+    private sealed class PagedHandler(Dictionary<int, string> pages) : HttpMessageHandler
     {
+        public ConcurrentBag<Uri> CapturedRequests { get; } = [];
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            CapturedRequests.Add(request.RequestUri!);
             var query = HttpUtility.ParseQueryString(request.RequestUri!.Query);
-            int page = int.TryParse(query["pagination[page]"], out int p) ? p : 1;
-            string json = pages.TryGetValue(page, out string? r) ? r : EmptyPage(page);
-
+            int page = int.TryParse(query["page"], out int p) ? p : 1;
+            string json = pages.TryGetValue(page, out string? r) ? r : EmptyEnvelope(page);
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent(json, Encoding.UTF8, "application/json")
@@ -120,17 +158,15 @@ public sealed class SWUApiClientTests
         }
     }
 
-    /// <summary>
-    /// Returns HTTP 429 for the first <paramref name="failCount"/> requests, then succeeds.
-    /// </summary>
-    private sealed class RateLimitHandler(string successJson, int failCount = 1) : HttpMessageHandler
+    private sealed class TransientStatusHandler(HttpStatusCode statusCode, string successJson, int failCount = 1)
+        : HttpMessageHandler
     {
         private int _callCount;
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
-            if (System.Threading.Interlocked.Increment(ref _callCount) <= failCount)
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests));
+            if (Interlocked.Increment(ref _callCount) <= failCount)
+                return Task.FromResult(new HttpResponseMessage(statusCode));
 
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
             {
@@ -139,433 +175,390 @@ public sealed class SWUApiClientTests
         }
     }
 
-    /// <summary>Returns a fixed HTTP error status for every request.</summary>
     private sealed class ErrorHandler(HttpStatusCode statusCode) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
             => Task.FromResult(new HttpResponseMessage(statusCode));
     }
 
-    // ─── GetAllCardsAsync – query-string building ────────────────────────────
+    // ─── Query building ─────────────────────────────────────────────────────
 
-    [Theory]
-    [InlineData("""{"rarity":{"data":{"id":22,"attributes":{"name":"Special","description":"Extra metadata"}}}}""", "Special")]
-    [InlineData("""{"rarity":"Rare"}""", "Rare")]
-    [InlineData("{}", null)]
-    [InlineData("""{"rarity":null}""", null)]
-    [InlineData("""{"rarity":{"data":null}}""", null)]
-    [InlineData("""{"rarity":{"data":{"id":22,"attributes":{"name":null}}}}""", null)]
-    public async Task GetAllCardsAsync_WithRarity_DeserializesName(string attributesJson, string? expected)
+    [Fact]
+    public async Task GetAllCardsAsync_AlwaysRequestsEnLocaleAllPrintingsAndLimit100()
     {
-        var json = $$$$"""
-            {
-              "data": [{"id": 1, "attributes": {{{{attributesJson}}}}}],
-              "meta": {"pagination": {"page": 1, "pageSize": 100, "pageCount": 1, "total": 1}}
-            }
-            """;
-        var client = CreateClient(new CapturingHandler(json));
+        var handler = new CapturingHandler(BuildEnvelope(other: [BuildPrintingDoc("p-1", "Test Unit")]));
+        var client = CreateClient(handler);
 
-        var record = Assert.Single(await client.GetAllCardsAsync(new SWUCardFilter()));
+        await client.GetAllCardsAsync(new SWUCardFilter());
 
-        Assert.NotNull(record.Attributes);
-        Assert.Equal(expected, record.Attributes.Rarity);
+        var uri = Assert.Single(handler.CapturedRequests);
+        Assert.EndsWith("/card-database/cards", uri.AbsolutePath);
+        var query = HttpUtility.ParseQueryString(uri.Query);
+        Assert.Equal("en", query["locale"]);
+        Assert.Equal("all", query["filters[printingType]"]);
+        Assert.Equal("100", query["limit"]);
+        Assert.Equal("1", query["page"]);
+        Assert.Null(query["filters[sets]"]);
     }
 
     [Fact]
-    public async Task GetAllCardsAsync_WithMalformedRarity_ThrowsJsonException()
+    public async Task GetAllCardsAsync_WithExpansionId_IncludesSetsFilter()
+    {
+        var handler = new CapturingHandler(BuildEnvelope(other: [BuildPrintingDoc("p-1", "Test Unit")]));
+        var client = CreateClient(handler);
+
+        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionId: "6ac5441c9f3ec0ea66b6a6ee"));
+
+        var query = HttpUtility.ParseQueryString(handler.CapturedRequests[0].Query);
+        Assert.Equal("6ac5441c9f3ec0ea66b6a6ee", query["filters[sets]"]);
+    }
+
+    [Fact]
+    public async Task GetAllCardsAsync_WithExpansionCodeOnly_FiltersClientSideBySetCode()
+    {
+        var json = BuildEnvelope(other:
+        [
+            BuildPrintingDoc("p-1", "SOR Unit", legacyId: 1, legacyUid: "u1", setCode: "SOR"),
+            BuildPrintingDoc("p-2", "SHD Unit", legacyId: 2, legacyUid: "u2", setCode: "SHD")
+        ]);
+        var client = CreateClient(new CapturingHandler(json));
+
+        var result = await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "sor"));
+
+        var item = Assert.Single(result);
+        Assert.Equal("SOR Unit", item.Attributes?.Title);
+    }
+
+    [Fact]
+    public async Task GetAllCardsAsync_WithUpdatedSince_FiltersClientSide()
+    {
+        var json = BuildEnvelope(other:
+        [
+            BuildPrintingDoc("p-old", "Old Card", legacyId: 1, legacyUid: "u1", updatedAt: "2026-11-01T00:00:00.000Z"),
+            BuildPrintingDoc("p-new", "New Card", legacyId: 2, legacyUid: "u2", updatedAt: "2026-12-10T00:00:00.000Z")
+        ]);
+        var client = CreateClient(new CapturingHandler(json));
+        var since = new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+
+        var result = await client.GetAllCardsAsync(new SWUCardFilter(UpdatedSince: since));
+
+        var item = Assert.Single(result);
+        Assert.Equal("New Card", item.Attributes?.Title);
+    }
+
+    // ─── Payload CMS field adaptation ───────────────────────────────────────
+
+    [Fact]
+    public async Task GetAllCardsAsync_AdaptsLeaderCardWithReverseOrientationHtmlAndMultiAspects()
     {
         const string json = """
             {
-              "data": [{"id": 1, "attributes": {"rarity": {"data": {"id": 22, "attributes": {"name": 42}}}}}],
-              "meta": {"pagination": {"page": 1, "pageSize": 100, "pageCount": 1, "total": 1}}
+              "leaders": {
+                "docs": [{
+                  "id": "6b08305e6685a374245047e8",
+                  "legacyId": 65888,
+                  "legacyUid": null,
+                  "importId": "0001a_SWHA_SBVLX_Darth Vader",
+                  "isDefault": true,
+                  "cardNumber": "001",
+                  "orientation": "horizontal",
+                  "hasFoil": false,
+                  "locale": "en",
+                  "set": {
+                    "id": "set-ic27",
+                    "code": "IC27",
+                    "name": "Icons 2027 Edition",
+                    "legacyId": 143,
+                    "releaseDate": "2026-11-20T00:00:00.000Z"
+                  },
+                  "rarity": { "id": "r-s", "name": "Special", "code": "S" },
+                  "variantType": { "id": "vt-s", "slug": "standard", "name": "Standard" },
+                  "printingType": { "id": "pt-s", "slug": "standard", "name": "Original" },
+                  "artist": null,
+                  "cardImage": { "url": "https://cdn.svc.asmodee.net/production-payload-swu/card_medias/vader-front.png" },
+                  "reverse": {
+                    "cardImage": { "url": "https://cdn.svc.asmodee.net/production-payload-swu/card_medias/vader-back.png" },
+                    "orientation": "vertical"
+                  },
+                  "card": {
+                    "id": "c-vader",
+                    "cardUID": "5222380842",
+                    "legacyId": 65888,
+                    "title": "Darth Vader",
+                    "subtitle": "No One to Stop Us",
+                    "cost": null,
+                    "power": 5,
+                    "hp": 7,
+                    "upgradedPower": "+2",
+                    "upgradedHp": "+3",
+                    "abilityText_html": "<div class=\"payload-richtext\"><p><strong>Action:</strong> Draw a card.</p></div>",
+                    "auxiliaryText_html": "<div class=\"payload-richtext\"><p><strong>Epic Action:</strong> Deploy this leader.</p></div>",
+                    "types": [{ "id": "t-1", "slug": "leader", "name": "Leader" }],
+                    "arenas": [{ "id": "ar-1", "slug": "ground", "name": "Ground" }],
+                    "aspects": [
+                      { "id": "as-1", "slug": "vigilance", "name": "Vigilance" },
+                      { "id": "as-2", "slug": "vigilance", "name": "Vigilance" },
+                      "unpopulated-id-ignored"
+                    ],
+                    "traits": [{ "id": "tr-1", "slug": "sith", "name": "Sith" }],
+                    "keywords": [],
+                    "reverse": {
+                      "cost": 7,
+                      "power": 5,
+                      "hp": 7,
+                      "abilityText_html": "<div class=\"payload-richtext\"><p><strong>On Attack:</strong> Deal 2 damage.</p></div>",
+                      "types": [{ "id": "t-2", "slug": "leader-unit", "name": "Leader Unit" }]
+                    }
+                  }
+                }],
+                "totalDocs": 1, "limit": 100, "totalPages": 1, "page": 1
+              },
+              "bases": { "docs": [], "totalDocs": 0, "limit": 100, "totalPages": 0, "page": 1 },
+              "other": { "docs": [], "totalDocs": 0, "limit": 100, "totalPages": 0, "page": 1 }
             }
             """;
+
         var client = CreateClient(new CapturingHandler(json));
-
-        await Assert.ThrowsAsync<JsonException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
-    }
-
-    [Theory]
-    [InlineData("""{"data":[{"id":2,"attributes":{"name":"Vigilance"}},{"id":22,"attributes":{"name":"Heroism"}}]}""",
-        new[] { "Vigilance", "Heroism" })]
-    [InlineData("""{"data":[]}""", new string[0])]
-    [InlineData("""{"data":null}""", null)]
-    [InlineData("null", null)]
-    [InlineData("""["Vigilance","Heroism"]""", new[] { "Vigilance", "Heroism" })]
-    public async Task GetAllCardsAsync_WithNameLists_DeserializesNames(string namesJson, string[]? expected)
-    {
-        var json = $$$$"""
-            {
-              "data": [{"id": 1, "attributes": {
-                "aspects": {{{{namesJson}}}}, "traits": {{{{namesJson}}}}, "keywords": {{{{namesJson}}}}
-              }}],
-              "meta": {"pagination": {"page": 1, "pageSize": 100, "pageCount": 1, "total": 1}}
-            }
-            """;
-        var client = CreateClient(new CapturingHandler(json));
-
         var record = Assert.Single(await client.GetAllCardsAsync(new SWUCardFilter()));
+        var attrs = record.Attributes!;
 
-        Assert.NotNull(record.Attributes);
-        Assert.Equal(expected, record.Attributes.Aspects);
-        Assert.Equal(expected, record.Attributes.Traits);
-        Assert.Equal(expected, record.Attributes.Keywords);
+        Assert.Equal(65888, record.Id);
+        Assert.Equal("Darth Vader", attrs.Title);
+        Assert.Equal("No One to Stop Us", attrs.Subtitle);
+        Assert.Equal("5222380842", attrs.CardUid);
+        Assert.Equal(1, attrs.CardNumber);
+        Assert.Equal(7, attrs.Cost);
+        Assert.Equal(5, attrs.Power);
+        Assert.Equal(7, attrs.Hp);
+        Assert.Equal(2, attrs.UpgradePower);
+        Assert.Equal(3, attrs.UpgradeHp);
+        Assert.Equal("Action: Draw a card.", attrs.Text);
+        Assert.Equal("Epic Action: Deploy this leader.", attrs.EpicAction);
+        Assert.Equal("On Attack: Deal 2 damage.", attrs.DeployBox);
+        Assert.True(attrs.ArtFrontHorizontal);
+        Assert.False(attrs.ArtBackHorizontal);
+        Assert.Equal("https://cdn.svc.asmodee.net/production-payload-swu/card_medias/vader-front.png", attrs.ArtFront?.Data?.Attributes?.Url);
+        Assert.Equal("https://cdn.svc.asmodee.net/production-payload-swu/card_medias/vader-back.png", attrs.ArtBack?.Data?.Attributes?.Url);
+        Assert.Equal("Leader", attrs.Type?.Data?.Attributes?.Name);
+        Assert.Equal("Leader Unit", attrs.Type2?.Data?.Attributes?.Name);
+        Assert.Equal(["Vigilance", "Vigilance"], attrs.Aspects!);
+        Assert.Equal("Special", attrs.Rarity);
+        Assert.Equal("S", attrs.RarityDetails?.Character);
+        Assert.Equal("IC27", attrs.Expansion?.Data?.Attributes?.Code);
+        Assert.Equal(new DateOnly(2026, 11, 20), attrs.Expansion?.Data?.Attributes?.ReleaseDate);
     }
 
-    [Theory]
-    [InlineData("aspects", """{"id":2,"attributes":{"name":42}}""")]
-    [InlineData("traits", """{"id":2,"attributes":{"name":42}}""")]
-    [InlineData("keywords", """{"id":2,"attributes":{"name":42}}""")]
-    [InlineData("aspects", """{"id":2,"attributes":{}}""")]
-    [InlineData("traits", """{"id":2}""")]
-    [InlineData("keywords", "null")]
-    public async Task GetAllCardsAsync_WithMalformedRelationship_ThrowsJsonException(string field, string entryJson)
+    [Fact]
+    public async Task GetAllCardsAsync_NonDefaultPrintingWithoutLegacyUid_UsesPayloadIdAndLinksVariantOrReprint()
     {
-        var json = $$$$"""
-            {
-              "data": [{"id": 1, "attributes": {
-                "{{{{field}}}}": {"data": [{{{{entryJson}}}}]}
-              }}],
-              "meta": {"pagination": {"page": 1, "pageSize": 100, "pageCount": 1, "total": 1}}
-            }
-            """;
+        var json = BuildEnvelope(other:
+        [
+            BuildPrintingDoc(
+                id: "6b08308f6685a37424508b2c",
+                title: "Moff Gideon",
+                legacyId: null,
+                legacyUid: null,
+                cardUid: "2284519061",
+                isDefault: false,
+                variantName: "Hyperspace Foil",
+                printingTypeSlug: "variant",
+                hasFoil: true),
+            BuildPrintingDoc(
+                id: "6b08308f6685a37424508b2d",
+                title: "Moff Gideon",
+                legacyId: null,
+                legacyUid: null,
+                cardUid: "2284519061",
+                isDefault: false,
+                variantName: "Standard",
+                printingTypeSlug: "reprint",
+                hasFoil: false)
+        ]);
+
         var client = CreateClient(new CapturingHandler(json));
+        var records = await client.GetAllCardsAsync(new SWUCardFilter());
 
-        await Assert.ThrowsAsync<JsonException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
+        Assert.Equal(2, records.Count);
+        Assert.All(records, r => Assert.True(r.Id > 0));
+
+        var variant = records[0].Attributes!;
+        Assert.Equal("payload:6b08308f6685a37424508b2c", variant.CardUid);
+        Assert.Equal("2284519061", variant.VariantOf?.Data?.Attributes?.CardUid);
+        Assert.Null(variant.ReprintOf);
+        Assert.True(variant.Hyperspace);
+
+        var reprint = records[1].Attributes!;
+        Assert.Equal("payload:6b08308f6685a37424508b2d", reprint.CardUid);
+        Assert.Equal("2284519061", reprint.ReprintOf?.Data?.Attributes?.CardUid);
+        Assert.Null(reprint.VariantOf);
     }
 
-    [Fact]
-    public async Task GetAllCardsAsync_WithExpansionCode_IncludesCodeFilter()
-    {
-        // When only ExpansionCode is supplied the query must use the code-based filter.
-        var handler = new CapturingHandler(BuildStrapiPage(1, 1));
-        var client = CreateClient(handler);
-
-        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
-
-        var query = Uri.UnescapeDataString(handler.CapturedRequests[0].Query);
-        Assert.Contains("filters[expansion][code][$eq]=SOR", query);
-        Assert.DoesNotContain("filters[expansion][id]", query);
-    }
+    // ─── Multi-bucket concurrent pagination ─────────────────────────────────
 
     [Fact]
-    public async Task GetAllCardsAsync_WithExpansionId_IncludesIdFilter()
+    public async Task GetAllCardsAsync_FetchesAllPagesAcrossUnequalBuckets()
     {
-        // When ExpansionId is supplied the query must use the numeric ID filter.
-        var handler = new CapturingHandler(BuildStrapiPage(1, 1));
-        var client = CreateClient(handler);
-
-        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionId: 5));
-
-        var query = Uri.UnescapeDataString(handler.CapturedRequests[0].Query);
-        Assert.Contains("filters[expansion][id][$eq]=5", query);
-        Assert.DoesNotContain("filters[expansion][code]", query);
-    }
-
-    [Fact]
-    public async Task GetAllCardsAsync_WithUpdatedSince_IncludesDateFilter()
-    {
-        // When UpdatedSince is set the query must contain the ISO-8601 UTC timestamp.
-        var handler = new CapturingHandler(BuildStrapiPage(1, 1));
-        var client = CreateClient(handler);
-
-        var since = new DateTimeOffset(2025, 11, 1, 0, 0, 0, TimeSpan.Zero);
-        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR", UpdatedSince: since));
-
-        var query = Uri.UnescapeDataString(handler.CapturedRequests[0].Query);
-        Assert.Contains("filters[updatedAt][$gt]", query);
-        Assert.Contains("2025-11-01T00:00:00.000Z", query);
-    }
-
-    [Fact]
-    public async Task GetAllCardsAsync_WithoutUpdatedSince_OmitsDateFilter()
-    {
-        // When UpdatedSince is null the query must NOT contain a date filter.
-        var handler = new CapturingHandler(BuildStrapiPage(1, 1));
-        var client = CreateClient(handler);
-
-        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
-
-        var query = Uri.UnescapeDataString(handler.CapturedRequests[0].Query);
-        Assert.DoesNotContain("filters[updatedAt]", query);
-    }
-
-    [Fact]
-    public async Task GetAllCardsAsync_AlwaysSortsByUpdatedAtAsc()
-    {
-        // The sort order must always be updatedAt:asc to support stable incremental imports.
-        var handler = new CapturingHandler(BuildStrapiPage(1, 1));
-        var client = CreateClient(handler);
-
-        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
-
-        var query = Uri.UnescapeDataString(handler.CapturedRequests[0].Query);
-        Assert.Contains("updatedAt:asc", query);
-        Assert.Contains("cardNumber:asc", query);
-        Assert.Contains("sort[2]=id:asc", query);
-    }
-
-    [Fact]
-    public async Task GetAllCardsAsync_AlwaysRequestsEnLocale()
-    {
-        // Every request must include locale=en.
-        var handler = new CapturingHandler(BuildStrapiPage(1, 1));
-        var client = CreateClient(handler);
-
-        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
-
-        var query = Uri.UnescapeDataString(handler.CapturedRequests[0].Query);
-        Assert.Contains("locale=en", query);
-    }
-
-    // ─── GetAllCardsAsync – pagination ──────────────────────────────────────
-
-    [Fact]
-    public async Task GetAllCardsAsync_FetchesAllPages_ReturnsFlatList()
-    {
-        // A three-page response must yield all three cards in a single flat list.
         var pages = new Dictionary<int, string>
         {
-            [1] = BuildStrapiPage(1, 3, id: 1, title: "Card A", serialCode: "TC000001"),
-            [2] = BuildStrapiPage(2, 3, id: 2, title: "Card B", serialCode: "TC000002"),
-            [3] = BuildStrapiPage(3, 3, id: 3, title: "Card C", serialCode: "TC000003"),
+            [1] = BuildEnvelope(
+                leaders: [BuildPrintingDoc("l-1", "Leader 1", legacyId: 1, legacyUid: "l1")],
+                leadersTotal: 1,
+                leadersPages: 1,
+                other: [BuildPrintingDoc("o-1", "Other 1", legacyId: 2, legacyUid: "o1")],
+                otherTotal: 3,
+                otherPages: 3,
+                page: 1),
+            [2] = BuildEnvelope(
+                leaders: [],
+                leadersTotal: 1,
+                leadersPages: 1,
+                other: [BuildPrintingDoc("o-2", "Other 2", legacyId: 3, legacyUid: "o2")],
+                otherTotal: 3,
+                otherPages: 3,
+                page: 2),
+            [3] = BuildEnvelope(
+                leaders: [],
+                leadersTotal: 1,
+                leadersPages: 1,
+                other: [BuildPrintingDoc("o-3", "Other 3", legacyId: 4, legacyUid: "o3")],
+                otherTotal: 3,
+                otherPages: 3,
+                page: 3)
         };
-        var client = CreateClient(new FakePagedHandler(pages));
-
-        var result = await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
-
-        Assert.Equal(3, result.Count);
-        Assert.Contains(result, r => r.Attributes?.Title == "Card A");
-        Assert.Contains(result, r => r.Attributes?.Title == "Card B");
-        Assert.Contains(result, r => r.Attributes?.Title == "Card C");
-    }
-
-    [Fact]
-    public async Task GetAllCardsAsync_SinglePage_ReturnsCards()
-    {
-        // A single-page response must return all cards without extra requests.
-        var json = BuildStrapiPage(1, 1, id: 10, title: "Solo Card", serialCode: "SC000010");
-        var handler = new CapturingHandler(json);
+        var handler = new PagedHandler(pages);
         var client = CreateClient(handler);
 
-        var result = await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
+        var result = await client.GetAllCardsAsync(new SWUCardFilter());
 
-        Assert.Single(result);
-        Assert.Equal("Solo Card", result[0].Attributes?.Title);
-        Assert.Single(handler.CapturedRequests);
+        Assert.Equal(4, result.Count);
+        Assert.Equal(3, handler.CapturedRequests.Count);
+        Assert.Contains(result, r => r.Attributes?.Title == "Leader 1");
+        Assert.Contains(result, r => r.Attributes?.Title == "Other 3");
     }
 
     [Fact]
     public async Task GetAllCardsAsync_EmptyResponse_ReturnsEmptyList()
     {
-        // An empty data array must return an empty list without throwing.
-        var client = CreateClient(new CapturingHandler(EmptyPage()));
+        var client = CreateClient(new CapturingHandler(EmptyEnvelope()));
 
-        var result = await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
+        var result = await client.GetAllCardsAsync(new SWUCardFilter());
 
         Assert.Empty(result);
     }
 
-    [Fact]
-    public async Task GetAllCardsAsync_SendsCorrectPageNumbers()
-    {
-        // Page numbers in the request query string must increment from 1 through pageCount.
-        var pages = new Dictionary<int, string>
-        {
-            [1] = BuildStrapiPage(1, 2, id: 1, title: "Card A", serialCode: "PA000001"),
-            [2] = BuildStrapiPage(2, 2, id: 2, title: "Card B", serialCode: "PB000001"),
-        };
-        var capturing = new CapturingFakePagedHandler(pages);
-        var client = CreateClient(capturing);
-
-        await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
-
-        Assert.Equal(2, capturing.CapturedRequests.Count);
-        var q1 = Uri.UnescapeDataString(capturing.CapturedRequests[0].Query);
-        var q2 = Uri.UnescapeDataString(capturing.CapturedRequests[1].Query);
-        Assert.Contains("pagination[page]=1", q1);
-        Assert.Contains("pagination[page]=2", q2);
-    }
-
-    // ─── Rate-limit retry ────────────────────────────────────────────────────
+    // ─── Validation, retries & errors ───────────────────────────────────────
 
     [Theory]
-    [InlineData("""{"data":[]}""")]
-    [InlineData("""{"meta":{"pagination":{"page":1,"pageSize":100,"pageCount":1,"total":0}}}""")]
-    [InlineData("""{"data":[],"meta":{"pagination":{"page":1,"pageSize":0,"pageCount":1,"total":0}}}""")]
-    [InlineData("""{"data":[],"meta":{"pagination":{"page":1,"pageSize":100,"pageCount":0,"total":1}}}""")]
-    [InlineData("""{"data":[],"meta":{"pagination":{"page":1,"pageSize":100,"pageCount":1,"total":1}}}""")]
-    [InlineData("""{"data":[{"id":1}],"meta":{"pagination":{"page":1,"pageSize":100,"pageCount":1,"total":2}}}""")]
-    public async Task GetAllCardsAsync_MalformedPagination_ThrowsInsteadOfReturningPartialData(string json)
+    [InlineData("""{"leaders":{"docs":[],"totalDocs":1,"limit":100,"totalPages":1,"page":1},"bases":{"docs":[],"totalDocs":0,"limit":100,"totalPages":0,"page":1},"other":{"docs":[],"totalDocs":0,"limit":100,"totalPages":0,"page":1}}""")]
+    [InlineData("""{"leaders":{"docs":[],"totalDocs":0,"limit":0,"totalPages":0,"page":1},"bases":{"docs":[],"totalDocs":0,"limit":100,"totalPages":0,"page":1},"other":{"docs":[],"totalDocs":0,"limit":100,"totalPages":0,"page":1}}""")]
+    public async Task GetAllCardsAsync_MalformedPagination_ThrowsInvalidOperationException(string json)
     {
         var client = CreateClient(new CapturingHandler(json));
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
     }
 
     [Fact]
-    public async Task GetAllCardsAsync_MissingPaginationCounters_FailsDeserialization()
+    public async Task GetAllCardsAsync_MissingPaginationCounters_ThrowsJsonException()
     {
         var client = CreateClient(new CapturingHandler(
-            """{"data":[],"meta":{"pagination":{"page":1,"pageSize":100}}}"""));
+            """{"leaders":{"docs":[]},"bases":{"docs":[]},"other":{"docs":[]}}"""));
 
-        await Assert.ThrowsAsync<JsonException>(
-            () => client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR")));
+        await Assert.ThrowsAsync<JsonException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
     }
 
     [Fact]
-    public async Task GetAllCardsAsync_RepeatedIdentityAcrossPages_RejectsShiftedPagination()
+    public async Task GetAllCardsAsync_RepeatedPrintingIdAcrossPages_ThrowsInvalidOperationException()
     {
-        var client = CreateClient(new FakePagedHandler(new Dictionary<int, string>
+        var pages = new Dictionary<int, string>
         {
-            [1] = BuildStrapiPage(1, 2, id: 1),
-            [2] = BuildStrapiPage(2, 2, id: 1)
-        }));
+            [1] = BuildEnvelope(other: [BuildPrintingDoc("dup-id", "Card 1")], otherTotal: 2, otherPages: 2, page: 1),
+            [2] = BuildEnvelope(other: [BuildPrintingDoc("dup-id", "Card 1 Again")], otherTotal: 2, otherPages: 2, page: 2)
+        };
+        var client = CreateClient(new PagedHandler(pages));
 
-        await Assert.ThrowsAsync<InvalidOperationException>(
-            () => client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
     }
 
-    [Fact]
-    public async Task GetAllCardsAsync_ZeroPageCountWithNoResults_ReturnsEmptyList()
+    [Theory]
+    [InlineData(HttpStatusCode.TooManyRequests)]
+    [InlineData(HttpStatusCode.ServiceUnavailable)]
+    public async Task GetAllCardsAsync_RetriesTransientStatus_ThenSucceeds(HttpStatusCode statusCode)
     {
-        var client = CreateClient(new CapturingHandler(
-            """{"data":[],"meta":{"pagination":{"page":1,"pageSize":100,"pageCount":0,"total":0}}}"""));
+        var json = BuildEnvelope(other: [BuildPrintingDoc("p-retry", "Retry Card")]);
+        var client = CreateClient(new TransientStatusHandler(statusCode, json, failCount: 1));
 
-        Assert.Empty(await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR")));
-    }
+        var result = await client.GetAllCardsAsync(new SWUCardFilter());
 
-    [Fact]
-    public async Task GetAllCardsAsync_RetriesOnce_On429_ThenSucceeds()
-    {
-        // A single 429 response must trigger a retry and eventually return cards.
-        var json = BuildStrapiPage(1, 1, id: 99, title: "Retry Card", serialCode: "RC000099");
-        var client = CreateClient(new RateLimitHandler(json, failCount: 1));
-
-        var result = await client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"));
-
-        Assert.Single(result);
-        Assert.Equal("Retry Card", result[0].Attributes?.Title);
+        var record = Assert.Single(result);
+        Assert.Equal("Retry Card", record.Attributes?.Title);
     }
 
     [Fact]
     public async Task GetAllCardsAsync_ExceedsMaxRetries_ThrowsHttpRequestException()
     {
-        // When 429 persists beyond MaxRetries (3), the client must give up and throw.
-        var client = CreateClient(new RateLimitHandler(EmptyPage(), failCount: 10));
+        var client = CreateClient(new TransientStatusHandler(HttpStatusCode.TooManyRequests, EmptyEnvelope(), failCount: 10));
 
-        await Assert.ThrowsAsync<HttpRequestException>(
-            () => client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR")));
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
     }
 
-    // ─── Error handling ──────────────────────────────────────────────────────
-
-    [Fact]
-    public async Task GetAllCardsAsync_Throws_HttpRequestException_On500()
+    [Theory]
+    [InlineData(HttpStatusCode.InternalServerError)]
+    [InlineData(HttpStatusCode.NotFound)]
+    public async Task GetAllCardsAsync_NonRetryableHttpError_ThrowsHttpRequestException(HttpStatusCode statusCode)
     {
-        // A 500 Internal Server Error must surface as HttpRequestException immediately (no retry).
-        var client = CreateClient(new ErrorHandler(HttpStatusCode.InternalServerError));
+        var client = CreateClient(new ErrorHandler(statusCode));
 
-        await Assert.ThrowsAsync<HttpRequestException>(
-            () => client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR")));
+        await Assert.ThrowsAsync<HttpRequestException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
     }
 
     [Fact]
-    public async Task GetAllCardsAsync_Throws_HttpRequestException_On404()
+    public async Task GetAllCardsAsync_RedirectResponse_ThrowsInvalidOperationException()
     {
-        // A 404 Not Found must surface as HttpRequestException (no retry).
-        var client = CreateClient(new ErrorHandler(HttpStatusCode.NotFound));
+        var client = CreateClient(new ErrorHandler(HttpStatusCode.Found));
 
-        await Assert.ThrowsAsync<HttpRequestException>(
-            () => client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR")));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => client.GetAllCardsAsync(new SWUCardFilter()));
     }
 
     [Fact]
-    public async Task GetAllCardsAsync_CancellationToken_PropagatesOperationCancelledException()
+    public async Task GetAllCardsAsync_CancellationToken_PropagatesOperationCanceledException()
     {
-        // When the CancellationToken is already cancelled, the call must throw OperationCanceledException.
         using var cts = new CancellationTokenSource();
         cts.Cancel();
-
-        var client = CreateClient(new CapturingHandler(EmptyPage()));
+        var client = CreateClient(new CapturingHandler(EmptyEnvelope()));
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
-            () => client.GetAllCardsAsync(new SWUCardFilter(ExpansionCode: "SOR"), cts.Token));
+            () => client.GetAllCardsAsync(new SWUCardFilter(), cts.Token));
     }
 
     // ─── TryResolveExpansionIdAsync ──────────────────────────────────────────
 
     [Fact]
-    public async Task TryResolveExpansionIdAsync_ReturnsId_WhenFound()
+    public async Task TryResolveExpansionIdAsync_ResolvesSetValueByCodeOrName()
     {
-        // Must return the expansion ID from the first card's expansion relationship.
-        var json = BuildStrapiPage(1, 1, id: 1, expansionId: 42);
-        var handler = new CapturingHandler(json);
-        var client = CreateClient(handler);
-
-        int? id = await client.TryResolveExpansionIdAsync("SOR");
-
-        Assert.Equal(42, id);
-    }
-
-    [Fact]
-    public async Task TryResolveExpansionIdAsync_ReturnsNull_WhenEmptyResponse()
-    {
-        // An empty data array must cause the method to return null without throwing.
-        var client = CreateClient(new CapturingHandler(EmptyPage()));
-
-        int? id = await client.TryResolveExpansionIdAsync("SOR");
-
-        Assert.Null(id);
-    }
-
-    [Fact]
-    public async Task TryResolveExpansionIdAsync_ReturnsNull_OnHttpError()
-    {
-        // Any HTTP error must be swallowed and null returned (callers fall back to code filter).
-        var client = CreateClient(new ErrorHandler(HttpStatusCode.InternalServerError));
-
-        int? id = await client.TryResolveExpansionIdAsync("SOR");
-
-        Assert.Null(id);
-    }
-
-    [Fact]
-    public async Task TryResolveExpansionIdAsync_SendsCodeFilter_And_PageSize1()
-    {
-        // The discovery request must use the code filter with pageSize=1 (minimal data transfer).
-        var handler = new CapturingHandler(EmptyPage());
-        var client = CreateClient(handler);
-
-        await client.TryResolveExpansionIdAsync("SOTG");
-
-        var query = Uri.UnescapeDataString(handler.CapturedRequests[0].Query);
-        Assert.Contains("filters[expansion][code][$eq]=SOTG", query);
-        Assert.Contains("pagination[pageSize]=1", query);
-    }
-
-    // ─── Additional handler ──────────────────────────────────────────────────
-
-    /// <summary>
-    /// A paged handler that also captures all request URIs, used when both capturing
-    /// and paged-response behaviour are needed simultaneously.
-    /// </summary>
-    private sealed class CapturingFakePagedHandler(Dictionary<int, string> pages) : HttpMessageHandler
-    {
-        public List<Uri> CapturedRequests { get; } = [];
-
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-        {
-            CapturedRequests.Add(request.RequestUri!);
-            var query = HttpUtility.ParseQueryString(request.RequestUri!.Query);
-            int page = int.TryParse(query["pagination[page]"], out int p) ? p : 1;
-            string json = pages.TryGetValue(page, out string? r) ? r : EmptyPage(page);
-
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        const string filtersJson = """
             {
-                Content = new StringContent(json, Encoding.UTF8, "application/json")
-            });
-        }
+              "sets": [
+                { "id": "6a674a2cd90b41f5a138b089", "label": "Intro Battle: Hoth", "value": "6a674a2cd90b41f5a138b089", "code": "IBH" },
+                { "id": "6ac5441c9f3ec0ea66b6a6ee", "label": "Icons 2027 Edition", "value": "6ac5441c9f3ec0ea66b6a6ee", "code": "IC27" }
+              ]
+            }
+            """;
+        var handler = new CapturingHandler(filtersJson);
+        var client = CreateClient(handler);
+
+        Assert.Equal("6ac5441c9f3ec0ea66b6a6ee", await client.TryResolveExpansionIdAsync("IC27"));
+        Assert.Equal("6a674a2cd90b41f5a138b089", await client.TryResolveExpansionIdAsync("Intro Battle: Hoth"));
+        Assert.EndsWith("/card-database/filters", handler.CapturedRequests[0].AbsolutePath);
+    }
+
+    [Fact]
+    public async Task TryResolveExpansionIdAsync_ReturnsNull_WhenNotFoundOrHttpError()
+    {
+        var emptyClient = CreateClient(new CapturingHandler("""{"sets":[]}"""));
+        Assert.Null(await emptyClient.TryResolveExpansionIdAsync("UNKNOWN"));
+
+        var errorClient = CreateClient(new ErrorHandler(HttpStatusCode.InternalServerError));
+        Assert.Null(await errorClient.TryResolveExpansionIdAsync("SOR"));
     }
 }

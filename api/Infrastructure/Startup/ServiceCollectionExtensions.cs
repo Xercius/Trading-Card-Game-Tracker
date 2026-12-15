@@ -178,11 +178,13 @@ internal static class ServiceCollectionExtensions
             builder.ConfigurePrimaryHttpMessageHandler(ImportHttpGuard.CreateNoRedirectHandler));
         services.AddSingleton(TimeProvider.System);
 
-        // Typed HTTP client for the Star Wars: Unlimited API.
+        // Typed HTTP client for the Star Wars: Unlimited official Payload CMS API.
         services.AddHttpClient<ISWUApiClient, SWUApiClient>(client =>
         {
-            client.BaseAddress = new Uri("https://admin.starwarsunlimited.com/api/");
+            client.BaseAddress = new Uri("https://back.starwarsunlimited.com/api/");
             client.Timeout = TimeSpan.FromMinutes(5);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("TCGTracker/1.0");
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/json");
         }).ConfigurePrimaryHttpMessageHandler(ImportHttpGuard.CreateNoRedirectHandler);
 
         // Typed HTTP client for Star Wars CCG catalog from swccg-card-json.

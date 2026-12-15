@@ -860,7 +860,7 @@ public sealed class SwuDbImporterTests(CustomWebApplicationFactory factory)
             id: 60001, title: "Obi-Wan Kenobi", serialCode: "06010020", cardUid: "9988001122",
             cardNumber: 20, expansionCode: "SOR", typeName: "Unit", rarity: "Rare", foil: false, imageUrl: null));
 
-        var client = new CapturingSWUApiClient(cards, expansionId: 2);
+        var client = new CapturingSWUApiClient(cards, expansionId: "2");
         var importer = CreateImporter(db, client);
 
         var options = new ImportOptions(DryRun: true, SetCode: "SOR");
@@ -886,7 +886,7 @@ public sealed class SwuDbImporterTests(CustomWebApplicationFactory factory)
             cardNumber: 21, expansionCode: "SOR", typeName: "Unit", rarity: "Common", foil: false, imageUrl: null));
 
         var since = new DateTimeOffset(2025, 11, 1, 0, 0, 0, TimeSpan.Zero);
-        var client = new CapturingSWUApiClient(cards, expansionId: 2);
+        var client = new CapturingSWUApiClient(cards, expansionId: "2");
         var importer = CreateImporter(db, client);
 
         var options = new ImportOptions(DryRun: true, SetCode: "SOR", UpdatedSince: since);
@@ -1238,16 +1238,16 @@ public sealed class SwuDbImporterTests(CustomWebApplicationFactory factory)
         var cards = ParseRecords(BuildStrapiPage(page: 1, pageCount: 1, id: 80001, title: "Rey",
             serialCode: "08010001", expansionId: 7));
 
-        // Client reports expansion ID 7 from TryResolveExpansionIdAsync.
-        var client = new CapturingSWUApiClient(cards, expansionId: 7);
+        // Client reports expansion ID "set-sor-id" from TryResolveExpansionIdAsync.
+        var client = new CapturingSWUApiClient(cards, expansionId: "set-sor-id");
         var importer = CreateImporter(db, client);
 
         var options = new ImportOptions(DryRun: true, SetCode: "SOR");
         var summary = await importer.ImportFromRemoteAsync(options);
 
-        // Filter must carry the resolved numeric ID, not the code string.
+        // Filter must carry the resolved set ID, not the code string.
         Assert.NotNull(client.CapturedFilter);
-        Assert.Equal(7, client.CapturedFilter.ExpansionId);
+        Assert.Equal("set-sor-id", client.CapturedFilter.ExpansionId);
         Assert.Null(client.CapturedFilter.ExpansionCode);
 
         // No fallback warning when the ID was resolved successfully.
@@ -1547,12 +1547,12 @@ public sealed class SwuDbImporterTests(CustomWebApplicationFactory factory)
     /// <summary>Returns a preconfigured list of cards for every <c>GetAllCardsAsync</c> call.</summary>
     private sealed class StubSWUApiClient(
         IReadOnlyList<StrapiRecord>? cards = null,
-        int? expansionId = null) : ISWUApiClient
+        string? expansionId = null) : ISWUApiClient
     {
         public Task<IReadOnlyList<StrapiRecord>> GetAllCardsAsync(SWUCardFilter filter, CancellationToken ct = default)
             => Task.FromResult<IReadOnlyList<StrapiRecord>>(cards ?? []);
 
-        public Task<int?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
+        public Task<string?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
             => Task.FromResult(expansionId);
     }
 
@@ -1562,7 +1562,7 @@ public sealed class SwuDbImporterTests(CustomWebApplicationFactory factory)
     /// </summary>
     private sealed class CapturingSWUApiClient(
         IReadOnlyList<StrapiRecord>? cards = null,
-        int? expansionId = null) : ISWUApiClient
+        string? expansionId = null) : ISWUApiClient
     {
         public SWUCardFilter? CapturedFilter { get; private set; }
 
@@ -1572,7 +1572,7 @@ public sealed class SwuDbImporterTests(CustomWebApplicationFactory factory)
             return Task.FromResult<IReadOnlyList<StrapiRecord>>(cards ?? []);
         }
 
-        public Task<int?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
+        public Task<string?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
             => Task.FromResult(expansionId);
     }
 
@@ -1582,8 +1582,8 @@ public sealed class SwuDbImporterTests(CustomWebApplicationFactory factory)
         public Task<IReadOnlyList<StrapiRecord>> GetAllCardsAsync(SWUCardFilter filter, CancellationToken ct = default)
             => throw exception;
 
-        public Task<int?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
-            => Task.FromResult<int?>(null);
+        public Task<string?> TryResolveExpansionIdAsync(string code, CancellationToken ct = default)
+            => Task.FromResult<string?>(null);
     }
 
     /// <summary>
